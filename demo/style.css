@@ -33,6 +33,16 @@ a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 0.2em
 a:hover { color: var(--signal); }
 :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 
+/* Scrollbars of the booth: a thin line of ink, no buttons, nothing behind it. */
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: rgba(21, 21, 21, 0.42) transparent; }
+}
+::-webkit-scrollbar { width: 11px; height: 11px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-thumb { background: rgba(21, 21, 21, 0.42); background-clip: content-box; border: 4px solid transparent; border-radius: 0; }
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active { background-color: var(--ink); }
+
 /* ── The bar ─────────────────────────────────────────────── */
 .bar { display: flex; align-items: baseline; gap: 0.5rem 1.75rem; flex-wrap: wrap; padding: 0.8rem 1.25rem 0.7rem; border-bottom: 1px solid var(--rule); }
 .wordmark { font-weight: 800; font-stretch: 125%; font-size: 1.5rem; letter-spacing: -0.035em; line-height: 1; text-decoration: none; }
@@ -45,7 +55,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) var(--desk); min-hei
 .booth { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; min-width: 0; min-height: 0; }
 .well { background: var(--well); overflow: auto; display: grid; place-items: safe center; padding: 2.25rem; position: relative; }
 .well.is-over { outline: 3px solid var(--signal); outline-offset: -3px; }
-.sheet { position: relative; flex: none; isolation: isolate; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
+.sheet { grid-area: 1 / 1; position: relative; flex: none; isolation: isolate; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
 .sheet.is-swipe { cursor: ew-resize; touch-action: pan-y; }
 .sheet canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 .sheet.is-sharp canvas { image-rendering: pixelated; }
@@ -62,7 +72,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) var(--desk); min-hei
 .divider span { position: absolute; top: 16px; font-size: 0.75rem; font-weight: 600; font-stretch: 112%; color: #fff; background: var(--signal); padding: 0.05rem 0.4rem; white-space: nowrap; }
 .divider .left { right: 0; }
 .divider .right { left: 1px; background: var(--ink); }
-.busy { position: absolute; inset: auto auto 0.9rem 0.9rem; margin: 0; background: var(--ink); color: var(--paper); padding: 0.3rem 0.7rem; font-size: 0.8125rem; }
+.busy { position: sticky; left: 0.9rem; bottom: 0.9rem; grid-area: 1 / 1; place-self: end start; max-width: min(34rem, 100%); z-index: 1; margin: 0; background: var(--ink); color: var(--paper); padding: 0.3rem 0.7rem; font-size: 0.8125rem; }
 .busy[hidden] { display: none; }
 .caption { margin: 0; padding: 0.55rem 1.25rem; border-top: 1px solid var(--rule); display: flex; gap: 0.3rem 1.5rem; flex-wrap: wrap; color: var(--ink-soft); font-size: 0.875rem; }
 .caption b { color: var(--ink); font-weight: 600; }
@@ -71,7 +81,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) var(--desk); min-hei
 .strip { border-top: 1px solid var(--rule); padding: 0.7rem 1.25rem 0.9rem; min-width: 0; }
 .strip-says { margin: 0 0 0.65rem; color: var(--ink-soft); font-size: 0.875rem; max-width: 68rem; }
 .strip-says strong { color: var(--ink); font-weight: 700; font-stretch: 112%; margin-right: 0.35rem; }
-.copies { list-style: none; margin: 0; padding: 0 0 0.15rem; display: flex; gap: 0.8rem; overflow-x: auto; }
+.copies { list-style: none; margin: 0; padding: 0 0 0.35rem; display: flex; gap: 0.8rem; overflow-x: auto; }
 .copies li { flex: 1 1 0; min-width: 6.6rem; }
 .copies .thumb { height: 3.5rem; background: var(--well); display: grid; place-items: center; overflow: hidden; }
 .copies canvas { display: block; max-width: 100%; max-height: 3.5rem; }

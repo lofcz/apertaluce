@@ -14,4 +14,4 @@ export {
   type PixelMarkResult,
   type RgbaImage,
 } from "./mark.ts";
-export { fingerprintDistance, FINGERPRINT_MATCH_BITS, pictureFingerprint } from "./fingerprint.ts";
+export { fingerprintDistance, FINGERPRINT_MATCH_BITS, pictureFingerprint } from "./likeness.ts";

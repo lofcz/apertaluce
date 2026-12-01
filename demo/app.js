@@ -46,7 +46,17 @@ function freshWorker() {
     calls.delete(event.data.id);
     done?.(event.data);
   };
+  // The worker's script, or one of the library's files it imports, did not load or did not run.
+  const mine = worker;
+  worker.onerror = (event) => {
+    event.preventDefault?.();
+    if (worker !== mine) return;
+    const failed = [...calls.values()];
+    calls.clear();
+    for (const done of failed) done({ error: LIBRARY_STOPPED });
+  };
 }
+const LIBRARY_STOPPED = "the library did not load. If a content blocker is on, it may have stopped one of this page's scripts; allow them for this page and reload.";
 const ask = (message, transfer) =>
   new Promise((resolve, reject) => {
     const id = nextCall++;
@@ -230,7 +240,9 @@ async function mark() {
     const copy = data.slice();
     made = await ask({ op: "mark", width, height, buffer: copy.buffer, secret: state.secret }, [copy.buffer]);
   } catch (error) {
-    if (run === state.run) busy.textContent = "This picture could not be marked: " + error.message;
+    if (run !== state.run) return;
+    busy.textContent = "This picture could not be marked: " + error.message;
+    for (const li of document.querySelectorAll('li[data-state="waiting"]')) reading(li, "not read", "missed");
     return;
   }
   if (run !== state.run) return;

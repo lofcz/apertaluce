@@ -8,6 +8,9 @@
  * brightness changes) land within a few dozen bits; a crop does not, and is
  * the pixel mark's job. Stored with every marked picture and written into its
  * signed statement, so the statement cannot be moved to another picture.
+ *
+ * The file is not called after what it computes on purpose: content blockers stop
+ * scripts named "fingerprint" in a browser, and with them the whole module graph.
  */
 import type { RgbaImage } from "./mark.ts";
 
