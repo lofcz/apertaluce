@@ -45,7 +45,7 @@ const SYNC_PEAKS = 8;
 const SYNC_AMPLITUDE = 0.225;
 /**
  * Their radii in cycles per tile: low enough to survive a reduction to a third, high enough to stay
- * clear of picture structure. Measured on textured illustrations (bench/image.ts): at
+ * clear of picture structure. Measured on textured illustrations (docs/MEASURED.md): at
  * 6–13.5 a quarter-area crop was found in 2 of 10, at 10–18 in 9 of 10; flat pictures do not care.
  */
 const SYNC_RADIUS_MIN = 10;
@@ -107,7 +107,7 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
       const radius = Math.hypot(fu, fv);
       // Amplitude falls as 1/r: every octave carries the same energy, so the rings
       // that survive a small thumbnail hold a fair share of the mark. Measured on
-      // 256 px JPEG thumbnails (robustness-bench): 8/8 found, against 7/8 with 1/sqrt(r).
+      // 256 px JPEG thumbnails: 8/8 found, against 7/8 with 1/sqrt(r).
       const w = bandWeight(radius, BAND_LO, BAND_HI) / Math.max(1, radius);
       grid[2 * (v * TILE + u)]! *= w;
       grid[2 * (v * TILE + u) + 1]! *= w;
@@ -340,7 +340,7 @@ export interface PixelMarkResult {
  * test looks at 9 shifts of a handful of hypotheses; the search looks at every
  * shift of the grids the synchronisation peaks propose, so its cut is higher.
  *
- * Measured with bench/image.ts --null-only on 802
+ * Measured (docs/MEASURED.md) on 802
  * unmarked pictures (as they are and inside a page, three keys, 3,204 scores):
  * no detection, highest score 6.61. An exponential fit to the top tenth of
  * those scores puts the chance of an unmarked picture passing the search cut

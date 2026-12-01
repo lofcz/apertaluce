@@ -94,6 +94,6 @@ export function fingerprintDistance(a: string, b: string): number {
 
 /**
  * Two pictures within this many bits are the same picture. Measured in
- * bench/image.ts --fingerprint.
+ * the application this came from, on 477 pictures: 2 of 113,526 pairs of different pictures within it.
  */
 export const FINGERPRINT_MATCH_BITS = 40;
