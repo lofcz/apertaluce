@@ -1,6 +1,6 @@
 {
   "name": "apertaluce",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keyed, invisible marks for pictures, sound and video that survive re-encoding and editing. Pure TypeScript, no dependencies.",
   "type": "module",
   "main": "./lib/index.js",
