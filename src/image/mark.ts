@@ -45,6 +45,8 @@ export const TILES_PER_SHORT_SIDE = 4;
 const BAND_LO = 3;
 const BAND_SPLIT = 26;
 const BAND_HI = 48;
+/** Upper edge of the rings a copy reduced to a quarter and less still holds. */
+const BAND_LOW_HI = 12;
 
 /**
  * Synchronisation peaks: plain sinusoids in the tile, sharp points in a copy's spectrum that
@@ -74,6 +76,8 @@ export interface PixelKey {
   /** The coarse and the fine part, each of unit variance (the embedder scales them separately). */
   coarse: Float32Array;
   fine: Float32Array;
+  /** The lowest rings alone (what a thumbnail keeps), unit variance: written where the picture's own shapes carry it. */
+  low: Float32Array;
   /** Tile frequencies (cycles per tile) of the synchronisation peaks: the coarse part's eight, then the fine part's. */
   sync: Array<[number, number]>;
   /** conj(FFT(tile)) restricted to the band, per fold size. */
@@ -183,9 +187,10 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
   const sync = [...coarseSync, ...fineSync];
   unit(coarse);
   unit(fine);
+  const low = unit(part(BAND_LO, BAND_LOW_HI, 1));
   const tile = new Float32Array(TILE * TILE);
-  for (let i = 0; i < tile.length; i++) tile[i] = coarse[i]! + fine[i]!;
-  return { tile, coarse, fine, sync, spectra: new Map(), id };
+  for (let i = 0; i < tile.length; i++) tile[i] = coarse[i]! + fine[i]! + low[i]!;
+  return { tile, coarse, fine, low, sync, spectra: new Map(), id };
 }
 
 /** conj(FFT) of the key tile sampled on an `n`×`n` fold grid, limited to frequencies up to `maxRadius`. */
@@ -258,6 +263,12 @@ function boxBlur(src: Float32Array, width: number, height: number, radius: numbe
 export interface EmbedOptions {
   /** Multiplies the amplitude; 1 is the tuned default. */
   strength?: number;
+  /**
+   * Multiplies the part a thumbnail keeps (the lowest rings, written on the strokes of edges
+   * and into busy ground); 1 is the tuned default, 0 leaves it out. It is the strongest change
+   * the mark makes to a picture, and the only part a copy reduced to a third and less is found by.
+   */
+  thumbnail?: number;
 }
 
 /**
@@ -286,6 +297,29 @@ const DETAIL_FREE = 0.8;
  * there differ from their surroundings, counted above `EDGE_FREE` grey levels and up to
  * `EDGE_CEIL`. The coarse part gets `EDGE_COARSE` of it.
  */
+/**
+ * The lowest rings in busy ground: this share of what such ground hides (see the amplitude
+ * map), where the picture changes by more than `LOW_FREE` grey levels at that scale, up to
+ * `LOW_CEIL`.
+ */
+const LOW_SLOPE = 0.5;
+const LOW_FREE = 1.5;
+const LOW_CEIL = 3;
+/** The bare threshold of a coarse pattern on flat ground (grey levels), and that to the power 0.3. */
+const LOW_BARE_LEVEL = 0.35;
+const LOW_BARE = Math.pow(LOW_BARE_LEVEL, 0.3);
+/** The amplitude of the lowest rings for ground that changes by 0, 0.25, … grey levels (the rule above, tabulated). */
+const LOW_HIDES = Float32Array.from({ length: 256 }, (_, i) => Math.max(0, Math.min(LOW_CEIL, LOW_SLOPE * (Math.pow(i / 4, 0.7) * LOW_BARE - LOW_BARE_LEVEL))));
+/** Cells (of four pixels) within which busy ground must be busy throughout. */
+const LOW_REACH = 3;
+/**
+ * The lowest rings on strokes: every pixel of a line or an edge moves by this share of the
+ * step across it (the difference of its neighbours), up to `EDGE_LOW_CEIL` grey levels. It is
+ * what moving the edge by that fraction of a pixel would do, and a thumbnail keeps it.
+ */
+const STROKE_TEXTURE_MAX = 1.5;
+const EDGE_SHIFT = 0.13;
+const EDGE_LOW_CEIL = 8;
 const EDGE_SHARE = 0.12;
 const EDGE_FREE = 6;
 const EDGE_CEIL = 3;
@@ -345,7 +379,7 @@ function blur3(src: Float32Array, width: number, height: number): Float32Array {
  * are smooth, or follow a stroke cell by cell; every pixel takes its cell's
  * value). `strength` is folded in.
  */
-function amplitudeMap(image: RgbaImage, factor: number, strength: number): { coarse: Float32Array; fine: Float32Array; width: number; height: number } {
+function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStrength: number): { coarse: Float32Array; fine: Float32Array; low: Float32Array; stroke: Uint8Array; width: number; height: number } {
   const { data, width, height } = image;
   const mw = Math.ceil(width / factor);
   const mh = Math.ceil(height / factor);
@@ -412,6 +446,36 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number): { coa
     }
   }
   const hidden = blur3(minFilter(pooled, pw, ph, 2), pw, ph);
+  // Where the picture is busy at the scale of the lowest rings (foliage, a crowd, a cluttered
+  // desk; not one outline on flat ground, which the wide minimum removes), those rings hide in it.
+  const pooledMean = new Float32Array(pw * ph);
+  for (let py = 0; py < ph; py++) {
+    const rowA = 2 * py * mw;
+    const rowB = Math.min(mh - 1, 2 * py + 1) * mw;
+    for (let px = 0; px < pw; px++) {
+      const xa = 2 * px;
+      const xb = Math.min(mw - 1, xa + 1);
+      pooledMean[py * pw + px] = (mean[rowA + xa]! + mean[rowA + xb]! + mean[rowB + xa]! + mean[rowB + xb]!) * 0.25;
+    }
+  }
+  // How much the picture itself changes within a few cells: it answers only next to the change,
+  // so the minimum over a few cells is enough to drop a lone outline and keep ground that is
+  // busy throughout.
+  // (taken against the four cells two away, so that an even slope, which hides nothing, reads as nothing)
+  const local = new Float32Array(pw * ph);
+  for (let py = 0; py < ph; py++) {
+    const up = Math.max(0, py - 2) * pw;
+    const down = Math.min(ph - 1, py + 2) * pw;
+    for (let px = 0; px < pw; px++) {
+      const left = Math.max(0, px - 2);
+      const right = Math.min(pw - 1, px + 2);
+      const here = py * pw + px;
+      local[here] = Math.abs(pooledMean[here]! - (pooledMean[up + px]! + pooledMean[down + px]! + pooledMean[py * pw + left]! + pooledMean[py * pw + right]!) * 0.25);
+    }
+  }
+  const busy = blur3(minFilter(boxBlur(local, pw, ph, 2), pw, ph, LOW_REACH), pw, ph);
+  const low = new Float32Array(mw * mh);
+  const stroke = new Uint8Array(mw * mh);
   const coarse = new Float32Array(mw * mh);
   for (let my = 0; my < mh; my++) {
     const from = (my >> 1) * pw;
@@ -420,13 +484,20 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number): { coa
       const texture = detail > 0 ? detail : 0;
       // A change far smaller than the step it sits on does not show, and it is what a flat drawing
       // keeps of the mark after lossy compression and reduction.
-      const stroke = fine[i]! - EDGE_FREE;
-      const onEdge = stroke > 0 ? Math.min(EDGE_CEIL, EDGE_SHARE * stroke) : 0;
+      const step = fine[i]! - EDGE_FREE;
+      const onEdge = step > 0 ? Math.min(EDGE_CEIL, EDGE_SHARE * step) : 0;
+      // A stroke has flat ground beside it. In texture every pixel is a step, and the lowest rings
+      // would lie over the whole of it as a film.
+      if (step > 0 && texture < STROKE_TEXTURE_MAX) stroke[i] = 1;
+      // What ground that changes by c grey levels hides of a pattern at its own scale: about
+      // c^0.7 times the bare threshold^0.3 (Watson's rule for a masked coefficient); half of it is used.
+      const crowd = busy[from + (mx >> 1)]!;
+      low[i] = crowd > LOW_FREE ? lowStrength * LOW_HIDES[crowd >= 64 ? 255 : (crowd * 4) | 0]! : 0;
       coarse[i] = strength * Math.max(Math.min(COARSE_CEIL, COARSE_FLOOR + COARSE_SLOPE * texture), EDGE_COARSE * onEdge);
       fine[i] = strength * Math.min(FINE_CEIL, Math.max(FINE_SLOPE * texture, onEdge));
     }
   }
-  return { coarse, fine, width: mw, height: mh };
+  return { coarse, fine, low, stroke, width: mw, height: mh };
 }
 
 /**
@@ -437,9 +508,15 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
   const { data, width, height } = image;
   const short = Math.min(width, height);
   const factor = Math.max(1, Math.round(short / 512));
-  const amplitude = amplitudeMap(image, factor, options.strength ?? 1);
+  const lowStrength = (options.strength ?? 1) * (options.thumbnail ?? 1);
+  const amplitude = amplitudeMap(image, factor, options.strength ?? 1, lowStrength);
   const coarseAmp = amplitude.coarse;
   const fineAmp = amplitude.fine;
+  const lowAmp = amplitude.low;
+  const onStroke = amplitude.stroke;
+  const edgeShift = EDGE_SHIFT * lowStrength;
+  const edgeCeil = EDGE_LOW_CEIL * lowStrength;
+  const down = 4 * width;
 
   // Tile phase per column / row: the period is short / TILES_PER_SHORT_SIDE pixels.
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
@@ -455,6 +532,7 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
   }
   const coarseRow = new Float32Array(TILE + 1);
   const fineRow = new Float32Array(TILE + 1);
+  const lowRow = new Float32Array(TILE + 1);
   let squared = 0;
   let touched = 0;
   // The dither: one draw per pixel, the same for every run on the same picture.
@@ -468,9 +546,12 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
     for (let c = 0; c < TILE; c++) {
       coarseRow[c] = key.coarse[rowA + c]! * (1 - wy) + key.coarse[rowB + c]! * wy;
       fineRow[c] = key.fine[rowA + c]! * (1 - wy) + key.fine[rowB + c]! * wy;
+      lowRow[c] = key.low[rowA + c]! * (1 - wy) + key.low[rowB + c]! * wy;
     }
     coarseRow[TILE] = coarseRow[0]!;
     fineRow[TILE] = fineRow[0]!;
+    lowRow[TILE] = lowRow[0]!;
+    const inner = py > 0 && py < height - 1;
     const cells = Math.floor(py / factor) * amplitude.width;
     let p = 4 * py * width;
     for (let px = 0; px < width; px++, p += 4) {
@@ -480,9 +561,18 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
       const cx = x0[px]!;
       const wx = xw[px]!;
       const at = cells + cellOf[px]!;
-      const change =
+      let change =
         coarseAmp[at]! * (coarseRow[cx]! + (coarseRow[cx + 1]! - coarseRow[cx]!) * wx) +
         fineAmp[at]! * (fineRow[cx]! + (fineRow[cx + 1]! - fineRow[cx]!) * wx);
+      let lowest = lowAmp[at]!;
+      if (edgeShift > 0 && onStroke[at] === 1 && inner && px > 0 && px < width - 1) {
+        // The step across this pixel, from its four neighbours (green stands in for brightness).
+        const across = data[p + 5]! - data[p - 3]!;
+        const along = data[p + 1 + down]! - data[p + 1 - down]!;
+        const step = ((across < 0 ? -across : across) + (along < 0 ? -along : along)) * 0.5 * edgeShift;
+        lowest += step > edgeCeil ? edgeCeil : step;
+      }
+      if (lowest > 0) change += lowest * (lowRow[cx]! + (lowRow[cx + 1]! - lowRow[cx]!) * wx);
       // Dithered rounding: the mean change is the wanted one even where that is a fraction of a level.
       const delta = Math.floor(change + (seed >>> 8) / 16777216);
       if (delta === 0) continue;
@@ -557,11 +647,12 @@ export interface PixelMarkResult {
  * shift of the grids the synchronisation peaks propose, so its cut is higher.
  *
  * Measured (docs/MEASURED.md) on unmarked pictures, as they are and inside a
- * page. Search: 2,168 scores, no detection, highest 6.33, 99 % under 5.88; an
- * exponential fit to the top tenth puts the chance of passing 7.5 at about 1 in
- * a million per picture and key. Aligned test alone: 1,610 scores, highest 4.68;
- * the same fit gives about 5 in ten million for 6.5. Both are extrapolations,
- * not counts.
+ * page. Search: 2,168 scores, no detection, highest 6.33, 99 % under 5.89; an
+ * exponential fit to the top tenth puts the chance of passing 7.5 at about 2 in
+ * a million per picture and key. Aligned test alone (what a whole picture made
+ * small is found by): 1,610 scores, highest 4.86; the same fit gives about 3 in
+ * a million for 6.5 and 16 in a million for 6, which is why the cut stays at
+ * 6.5. Both are extrapolations, not counts.
  */
 export const ALIGNED_CUT = 6.5;
 export const SEARCH_CUT = 7.5;

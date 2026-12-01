@@ -74,7 +74,7 @@ A mark says one thing: this was marked with this key. No payload. Reading or for
 | Function                                        |                                                        |
 | ----------------------------------------------- | ------------------------------------------------------ |
 | `derivePixelKey(secret, id?)`                   | Key from a secret of 128 bits or more                  |
-| `embedPixelMark(image, key, options?)`          | Marks RGBA pixels in place; returns the PSNR           |
+| `embedPixelMark(image, key, options?)`          | Marks RGBA pixels in place; `thumbnail: 0` leaves out the part for thumbnails |
 | `detectPixelMark(image, key, options?)`         | `detected`, `score`, rotation, mirroring               |
 | `pixelMarkPlane(width, height, key, tiles?)`    | The mark alone, for pipelines that add it themselves   |
 | `pictureFingerprint(image)`                     | 256-bit perceptual fingerprint, 64 hex digits          |
@@ -123,7 +123,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 - Sound 1% faster, 25% faster, or shifted in pitch alone is not recognised.
 - The sound bench covers speech. Music has not been measured.
 - Under about a second of sound there is too little mark to read.
-- The picture mark is faint on purpose: flat colour gets single levels of grain. A thumbnail of 400 px or less, a reduction to 0.4 with JPEG on top, or a flat drawing reduced and saved as WebP is not recognised. Whole pictures made small are what the fingerprint is for.
+- The picture mark is faint on purpose: flat colour gets single levels of grain. What a thumbnail keeps is written only onto strokes and busy ground, so a 512 px thumbnail is found almost always, a 400 px one about half the time and smaller ones rarely; flat documents fare worst. Whole pictures made small are what the fingerprint is for.
 - Whoever holds the key can mark anything. The mark proves the key was used, not who used it.
 
 ## Develop

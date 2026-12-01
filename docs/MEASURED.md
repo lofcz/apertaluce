@@ -1,5 +1,78 @@
 # Measured
 
+## Picture mark: the part for thumbnails (apertaluce 0.4, 2026-12-01)
+
+A copy reduced to a third and less keeps only the lowest rings of the tile (wavelengths of 20
+pixels and more in a 1024 px picture), and those are what shows as a film when written onto flat
+colour. On flat colour anything under half a grey level is also rounded away by the reduction
+itself. 0.4 writes those rings (a third tile, rings 3 to 12) only where the picture carries them:
+
+- on the strokes of edges and lines that stand on flat ground: every pixel there moves by 13 %
+  of the step across it, at most 8 grey levels, which is what moving the edge by 0.13 of a pixel
+  would do (0.03 of a pixel for a hard black-on-white edge);
+- in ground that is busy throughout at that scale (not a lone outline, not an even slope): half
+  of what Watson's rule gives for a masked coefficient, c^0.7 · t^0.3 with t = 0.35 grey level,
+  at most 3 grey levels.
+
+`embedPixelMark(image, key, { thumbnail: 0 })` leaves the part out (0 to 1 scales it).
+
+Same 29 pictures as above; thumbnails by their longer side ("400" is 400×267 for a 3:2
+picture). The third column is 0.4 by set: samples · flat · soft.
+
+| change to the copy | 0.3.1 | 0.4 | 0.4 by set |
+| --- | --- | --- | --- |
+| unchanged | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 75 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 50 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| webp 60 | 26/29 | 27/29 | 4/5 · 11/12 · 12/12 |
+| half size, jpeg 80 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| quarter cut out | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| thumbnail 512 jpeg 80 | 2/29 | 27/29 | 5/5 · 11/12 · 11/12 |
+| thumbnail 400 jpeg 80 | 1/29 | 15/29 | 4/5 · 2/12 · 9/12 |
+| thumbnail 400 webp 75 | 0/29 | 8/29 | 3/5 · 0/12 · 5/12 |
+| thumbnail 320 jpeg 80 | 0/29 | 8/29 | 4/5 · 0/12 · 4/12 |
+| thumbnail 256 jpeg 80 | 0/29 | 7/29 | 3/5 · 1/12 · 3/12 |
+| thumbnail 256 png | 3/29 | 20/29 | 5/5 · 11/12 · 4/12 |
+| square cut from the middle, 400 px, jpeg 80 | 11/29 | 26/29 | 5/5 · 12/12 · 9/12 |
+| stretched 1.3 wide, jpeg 85 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| stretched to 0.75 wide, half size, jpeg 80 | 13/29 | 21/29 | 5/5 · 10/12 · 6/12 |
+| half cut out, then half size, jpeg 80 | 26/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.83, png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, jpeg 80 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, webp 82 | 18/29 | 23/29 | 3/5 · 8/12 · 12/12 |
+| in a page 0.66 as a canvas draws it, png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.5, png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.41, jpeg 85 | 23/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.83, partly off screen | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 1.25 (zoomed), png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| turned 7°, 0.7, jpeg 75 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| mirrored, turned 33° | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| ten pen strokes, 70 % crop, mirrored | 14/29 | 13/29 | 4/5 · 2/12 · 7/12 |
+| all | 601/841 | 717/841 | |
+
+What it costs, medians per set (PSNR · mean S-CIELAB difference · its 99th percentile on flat
+ground), 0.3.1 then 0.4:
+
+| set | 0.3.1 | 0.4 |
+| --- | --- | --- |
+| samples | 46.1 dB · 0.41 · 0.52 | 39.0 dB · 1.00 · 0.62 |
+| flat | 46.8 dB · 0.25 · 0.47 | 40.9 dB · 0.47 · 0.61 |
+| soft | 46.3 dB · 0.55 · 1.02 | 39.8 dB · 1.39 · 1.94 |
+
+The measure has no model of an edge or of busy ground hiding a change, and that is where all of
+the added change sits; flat ground reads as before. Nobody but the author has looked at 0.4
+pictures yet.
+
+Unmarked pictures with the 0.4 detector: search 2,168 scores, none found, highest 6.33, fit
+2.0e-6 for 7.5; aligned test 1,610 scores, highest 4.86, fit 2.9e-6 for 6.5 and 1.6e-5
+for 6 (the cut stays at 6.5). Marking takes 23 to 24 ms per megapixel.
+
+Published work does not go further down: no classical blind mark was found reported at a
+quarter size with JPEG on top; learned marks are tested to 0.32 without JPEG; benchmarks leave
+0.25 to fingerprints.
+
 ## Picture mark, scheme 3 (apertaluce 0.3.1, 2026-12-01)
 
 Scheme 1 wrote one coarse pattern at 1 to 3.2 grey levels everywhere; it showed as a film over

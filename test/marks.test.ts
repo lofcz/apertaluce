@@ -133,7 +133,7 @@ test("a flat drawing keeps its flat colour: single levels of grain, strokes bare
   const clean = drawing(1024, 768);
   const image: RgbaImage = { data: clean.data.slice(), width: clean.width, height: clean.height };
   const { psnr } = embedPixelMark(image, key);
-  assert(psnr > 46, `the change is small (${psnr.toFixed(1)} dB)`);
+  assert(psnr > 40, `the change is small (${psnr.toFixed(1)} dB)`);
   // Far from any edge no pixel moves by more than two levels, and the mean does not move.
   let worst = 0;
   let sum = 0;
@@ -151,6 +151,38 @@ test("a flat drawing keeps its flat colour: single levels of grain, strokes bare
   assert(Math.abs(sum / count) < 0.2, "and keeps its mean");
   assert(detectPixelMark(image, key).detected);
   assert(detectPixelMark(inPage(image, 0.83, 1280, 800, 210, 96), key).detected, "also inside a screen capture");
+});
+
+/** The picture reduced to a `k`-th, every pixel the mean of a k×k block: a thumbnail. */
+function reduced(image: RgbaImage, k: number): RgbaImage {
+  const width = Math.floor(image.width / k);
+  const height = Math.floor(image.height / k);
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      for (let c = 0; c < 4; c++) {
+        let sum = 0;
+        for (let dy = 0; dy < k; dy++) for (let dx = 0; dx < k; dx++) sum += image.data[4 * ((y * k + dy) * image.width + x * k + dx) + c]!;
+        data[4 * (y * width + x) + c] = Math.round(sum / (k * k));
+      }
+    }
+  }
+  return { data, width, height };
+}
+
+test("a thumbnail a third the size is found; the part for thumbnails can be left out", async () => {
+  const key = await derivePixelKey("test-key-0123456789abcdef");
+  const marked = drawing(1024, 768);
+  assert.equal(detectPixelMark(reduced(marked, 3), key).detected, false, "the unmarked thumbnail");
+  embedPixelMark(marked, key);
+  const found = detectPixelMark(reduced(marked, 3), key);
+  assert(found.detected, `the thumbnail (score ${found.score.toFixed(1)})`);
+  // Without the part for thumbnails the picture itself is still found, and it is changed less.
+  const plain = drawing(1024, 768);
+  const quiet = embedPixelMark(plain, key, { thumbnail: 0 });
+  const full = embedPixelMark(drawing(1024, 768), key);
+  assert(detectPixelMark(plain, key).detected);
+  assert(quiet.psnr > full.psnr + 1, `${quiet.psnr.toFixed(1)} dB without it, ${full.psnr.toFixed(1)} dB with it`);
 });
 
 test("frames with the overlay are found as one video; plain frames are not", async () => {
