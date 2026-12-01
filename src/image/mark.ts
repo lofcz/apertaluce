@@ -557,8 +557,8 @@ export interface PixelMarkResult {
  * shift of the grids the synchronisation peaks propose, so its cut is higher.
  *
  * Measured (docs/MEASURED.md) on unmarked pictures, as they are and inside a
- * page. Search: 2,174 scores, no detection, highest 6.33, 99 % under 5.91; an
- * exponential fit to the top tenth puts the chance of passing 7.5 at about 2 in
+ * page. Search: 2,168 scores, no detection, highest 6.33, 99 % under 5.88; an
+ * exponential fit to the top tenth puts the chance of passing 7.5 at about 1 in
  * a million per picture and key. Aligned test alone: 1,610 scores, highest 4.68;
  * the same fit gives about 5 in ten million for 6.5. Both are extrapolations,
  * not counts.
@@ -996,7 +996,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   // The peaks are looked for in a reduced picture; the grid they give is then checked on one
   // sharp enough to still hold the fine part of the mark.
   const sharp = w.factor === 1 ? w : whiten(image, 1100);
-  const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse);
+  const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse, w);
   if (found && found.score >= SEARCH_CUT) {
     return {
       detected: true,
@@ -1137,7 +1137,7 @@ function peakSpectrum(w: Whitened): Spectrum {
     const v = i >> 10;
     const fu = u < half ? u : u - n;
     const fv = v < half ? v : v - n;
-    if (fu * fu + fv * fv < 64) continue;
+    if (fu * fu + fv * fv < MIN_PEAK_RADIUS_SQ) continue;
     const value = peaks[i]! > PEAK_CAP ? PEAK_CAP : peaks[i]!;
     sum += value;
     sumSq += value * value;
@@ -1146,6 +1146,14 @@ function peakSpectrum(w: Whitened): Spectrum {
   const peakMean = sum / count;
   return { n, power, peaks, peakMean, peakSpread: Math.sqrt(Math.max(1e-6, sumSq / count - peakMean * peakMean)) };
 }
+
+/**
+ * Bins nearer the centre of the spectrum than this hold what is left of the picture's own slow
+ * changes (and of a page's layout) after whitening, not peaks; a constellation point that falls
+ * there does not count.
+ */
+const MIN_PEAK_RADIUS = 24;
+const MIN_PEAK_RADIUS_SQ = MIN_PEAK_RADIUS * MIN_PEAK_RADIUS;
 
 /** How many turned grids the search hands on to be checked by folding. */
 const SQUARE_GRIDS_KEPT = 12;
@@ -1204,7 +1212,7 @@ function constellationScore(spectrum: Spectrum, sync: Array<[number, number]>, f
     const [u, v] = sync[i]!;
     const kx = Math.round(n * (u * fu[0] + v * fv[0]));
     const ky = Math.round(n * (u * fu[1] + v * fv[1]));
-    if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < 64) continue;
+    if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
     const value = peaks[((ky + n) % n) * n + ((kx + n) % n)]!;
     const part = i < SYNC_PEAKS ? 0 : 1;
     sums[part]! += value > PEAK_CAP ? PEAK_CAP : value;
@@ -1240,7 +1248,7 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
         for (let i = 0; i < count; i++) {
           const kx = Math.round(cos[i]! * inverse);
           const ky = Math.round(sin[i]! * inverse);
-          if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < 64) continue;
+          if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
           const value = peaks[((ky + n) & (n - 1)) * n + ((kx + n) & (n - 1))]!;
           const capped = value > PEAK_CAP ? PEAK_CAP : value;
           if (i < SYNC_PEAKS) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
@@ -1291,7 +1299,7 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
   for (let ky = 0; ky < half - 2; ky++) {
     for (let kx = -half + 2; kx < half - 2; kx++) {
       if (ky === 0 && kx <= 0) continue;
-      if (kx * kx + ky * ky < 64) continue;
+      if (kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
       const row = ky * n;
       const col = (kx + n) & (n - 1);
       const value = power[row + col]!;
@@ -1440,9 +1448,11 @@ function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: Gri
   return best;
 }
 
-function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w): PeakSearchResult | null {
+function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w, middle?: Whitened & { factor: number }): PeakSearchResult | null {
   if (key.sync.length < 2 * SYNC_PEAKS - 2) return null;
-  const spectrum = peakSpectrum(w);
+  let spectrum = peakSpectrum(w);
+  /** What the spectrum in use was taken from; candidate grids are in its pixels. */
+  let from = w;
   const maxPeriod = Math.max(w.width, w.height) * 1.5;
   const minPeriod = 24;
   let best: PeakSearchResult | null = null;
@@ -1450,15 +1460,16 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
     for (const candidate of candidates) {
       const fitted = fitGrid(spectrum, key.sync, candidate);
       for (const grid of fitted ? [fitted] : [candidate]) {
-        // Cycles per pixel of the reduced picture, in pixels of the sharp one.
-        const ratio = sharp.factor / w.factor;
+        // Cycles per pixel of the picture the spectrum came from, in pixels of the sharp one.
+        const ratio = sharp.factor / from.factor;
         const onSharp: GridCandidate = { score: grid.score, fu: [grid.fu[0] * ratio, grid.fu[1] * ratio], fv: [grid.fv[0] * ratio, grid.fv[1] * ratio] };
         let result = verifyGrid(sharp, key, scratch, onSharp);
         // The peaks give the grid to about a bin of the spectrum; the fine part of the mark only
         // adds up when the grid is right to a fraction of a percent. A grid that already shows the
         // mark faintly is nudged in scale and angle to where it shows best.
         if (result.score >= REFINE_FROM) result = refineGrid(sharp, key, scratch, onSharp, result);
-        result.period = [result.period[0] * ratio, result.period[1] * ratio];
+        // Reported in pixels of the reduced picture, as the caller expects.
+        result.period = [(result.period[0] * sharp.factor) / w.factor, (result.period[1] * sharp.factor) / w.factor];
         result.sync = constellationScore(spectrum, key.sync, grid.fu, grid.fv);
         if (!best || result.score > best.score) best = result;
       }
@@ -1467,6 +1478,17 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
     return false;
   };
   if (consider(searchUprightGrids(spectrum, key, minPeriod, maxPeriod))) return best;
+  const reduced = spectrum;
+  if (middle && middle.factor < w.factor) {
+    // The reduced picture has lost the fine peaks. An upright copy is looked for once more in a
+    // sharper one (its middle, when it is larger than the transform), where they still stand.
+    spectrum = peakSpectrum(middle);
+    from = middle;
+    const found = consider(searchUprightGrids(spectrum, key, minPeriod, Math.max(middle.width, middle.height) * 1.5));
+    spectrum = reduced;
+    from = w;
+    if (found) return best;
+  }
   if (consider(searchSquareGrids(spectrum, key, minPeriod, maxPeriod))) return best;
   consider(searchAnyGrids(spectrum, key, minPeriod, maxPeriod).slice(0, 4));
   return best;

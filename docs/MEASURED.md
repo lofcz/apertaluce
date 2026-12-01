@@ -1,6 +1,6 @@
 # Measured
 
-## Picture mark, scheme 3 (apertaluce 0.3, 2026-12-01)
+## Picture mark, scheme 3 (apertaluce 0.3.1, 2026-12-01)
 
 Scheme 1 wrote one coarse pattern at 1 to 3.2 grey levels everywhere; it showed as a film over
 flat colour and as mottling beside lines. Scheme 3 has three places to put the mark:
@@ -21,8 +21,9 @@ column below. The picture figures further down this file are scheme 1.
 29 pictures at 1024 px on the short side: 5 generated samples (2 photographs, a cartoon, a
 diagram, a painted illustration), 12 screenshots of documents and interfaces (flat colour, text),
 12 cover illustrations enlarged from small files (soft, no fine detail). "In a page" is the
-picture reduced the cheap way a browser does it and set into a 1440 px page with a header, a
-side column and lines of text. Each version at its own search cut (0.2.0: 8, 0.3: 7.5). The last
+picture reduced and set into a 1440 px page with a header, a side column and lines of text; "as a
+canvas draws it" takes every pixel from its four nearest with nothing averaged first, which is
+what a browser canvas does and what a real capture from Chromium behaved like. Each version at its own search cut (0.2.0: 8, 0.3: 7.5). The last
 column is 0.3 by set: samples · flat · soft.
 
 | change to the copy | 0.2.0 | 0.3 | 0.3 by set |
@@ -38,15 +39,18 @@ column is 0.3 by set: samples · flat · soft.
 | in a page 0.83, png | 18/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | in a page 0.66, png | 18/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | in a page 0.66, jpeg 80 | 9/29 | 29/29 | 5/5 · 12/12 · 12/12 |
-| in a page 0.66, webp 82 | 3/29 | 17/29 | 3/5 · 2/12 · 12/12 |
+| in a page 0.66, webp 82 | 3/29 | 18/29 | 3/5 · 3/12 · 12/12 |
+| in a page 0.66 as a canvas draws it, png | not run | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | not run | 29/29 | 5/5 · 12/12 · 12/12 |
 | in a page 0.5, png | 25/29 | 29/29 | 5/5 · 12/12 · 12/12 |
-| in a page 0.41, jpeg 85 | 1/29 | 16/29 | 4/5 · 11/12 · 1/12 |
+| in a page 0.41, jpeg 85 | 1/29 | 23/29 | 5/5 · 12/12 · 6/12 |
 | in a page 0.83, partly off screen | 12/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | in a page 1.25 (zoomed), png | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | turned 7°, 0.7, jpeg 75 | 17/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | mirrored, turned 33° | 20/29 | 29/29 | 5/5 · 12/12 · 12/12 |
 | ten pen strokes, 70 % crop, mirrored | 0/29 | 14/29 | 4/5 · 3/12 · 7/12 |
-| all | 306/551 | 451/551 | |
+| the 19 changes both were run on | 306/551 | 459/551 | |
+| all 21 | | 517/609 | |
 
 Not reached: thumbnails of 400 px and under, reductions to about 0.4 with JPEG on top, a flat
 picture reduced and then saved as WebP, and a cropped, mirrored copy with pen strokes over it. A
@@ -71,12 +75,12 @@ Scheme 1 on the five samples: mean 0.54 to 2.12, PSNR 38.7 to 43.7 dB.
 
 ### Unmarked pictures
 
-Search: 2,174 scores (1,087 pictures and pages, two keys), no detection, highest 6.33, 99 % under
-5.91, median 4.97; an exponential fit to the top tenth gives 1.6e-6 for passing 7.5
+Search: 2,168 scores (1,084 pictures and pages, two keys), no detection, highest 6.33, 99 % under
+5.88, median 4.97; an exponential fit to the top tenth gives 1.3e-6 for passing 7.5
 (extrapolated). Aligned test alone: 1610 scores, highest 4.68; the fit gives 5.2e-7 for 6.5.
 
 ### Time
 
 On one core of a desktop machine under Bun 1.4, medians: marking 20 to 22 ms per megapixel
-(0.2.0: 37 to 46); reading a marked picture of 1 MP 86 to 106 ms; an unmarked one 765 to 783 ms
+(0.2.0: 37 to 46); reading a marked picture of 1 MP 79 to 119 ms; an unmarked one 630 to 820 ms
 (every stage runs before the answer is no).
