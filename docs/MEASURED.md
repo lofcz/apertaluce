@@ -1,5 +1,41 @@
 # Measured
 
+## Picture mark, scheme 2 (2026-12-01)
+
+Scheme 1 wrote one coarse pattern at 1 to 3.2 grey levels everywhere. It showed as a film over
+flat colour and as mottling beside lines. Scheme 2 writes a coarse part at 0.3 grey level
+(dithered) and a fine part only into texture, 0.4 grey level per grey level of local fine detail.
+Keys of scheme 1 do not read scheme 2 pictures and the other way round. The picture figures
+further down this file are scheme 1.
+
+Visibility: S-CIELAB colour difference (Zhang and Wandell's spatial filters without the negative
+luminance lobe, 40 pixels per degree) between a picture and its marked copy. The measure has no
+model of texture hiding noise, so textured pictures read higher than they look.
+
+| picture (5 generated samples) | scheme 1 PSNR | scheme 2 PSNR | scheme 1 mean / 99th pct | scheme 2 mean / 99th pct |
+| --- | --- | --- | --- | --- |
+| photograph, classroom | 40.2 dB | 45.9 dB | 1.17 / 6.63 | 0.41 / 3.08 |
+| photograph, town square | 39.4 dB | 41.3 dB | 1.27 / 6.43 | 0.69 / 3.89 |
+| cartoon, flat colours | 42.8 dB | 52.8 dB | 0.84 / 6.60 | 0.16 / 1.15 |
+| diagram, flat colours | 43.7 dB | 54.4 dB | 0.54 / 2.65 | 0.11 / 0.38 |
+| painted illustration, texture everywhere | 38.7 dB | 41.8 dB | 2.12 / 9.91 | 1.10 / 6.46 |
+
+Detector scores on the same five pictures (search cut 7.5 at the time of the run; it is 8 now):
+
+| copy | scheme 1 median | scheme 2 median | scheme 2 found |
+| --- | --- | --- | --- |
+| unchanged | 19.4 | 22.8 | 5/5 |
+| JPEG 50 | 17.1 | 21.1 | 5/5 |
+| WebP 60 | 15.2 | 18.8 | 3/5 (the two flat pictures are lost) |
+| half size, JPEG 80 | 16.5 | 10.0 | 4/5 |
+| a quarter of the area, cut out | 14.1 | 12.4 | 5/5 |
+| turned 33° | 14.4 | 23.0 | 5/5 |
+| 256 px thumbnail, JPEG 80 | 9.8 | 5.1 | 0/5 |
+
+Unmarked pictures: 1,083 scores (802 pictures as they are, a third of them also inside a page,
+one key), no detection, highest 6.78, 99 % under 6.0, median 5.23. An exponential fit to the top
+tenth gives about 1 in ten million for passing the cut of 8 (extrapolated).
+
 Benches are in `bench/` and go through the ffmpeg command line. Scores are in standard
 deviations of the detector's own correlation surface; "found" is the count over the cut.
 

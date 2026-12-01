@@ -30,15 +30,21 @@ export interface RgbaImage {
 }
 
 /** Bump when the tile layout changes; old keys keep detecting old pictures. */
-export const PIXEL_MARK_SCHEME = 1;
+export const PIXEL_MARK_SCHEME = 2;
 
 /** Canonical tile resolution (cells per side). */
 const TILE = 128;
 /** Tiles across the picture's shorter side at embed time. */
 export const TILES_PER_SHORT_SIDE = 4;
-/** Pattern band in cycles per tile. Below: picture content dominates and the eye sees it. Above: thumbnails erase it. */
+/**
+ * The pattern has two parts, by cycles per tile. The coarse part (`BAND_LO` to `BAND_SPLIT`) is
+ * what a reduced copy keeps, but nothing in a picture hides a coarse pattern, so it is written
+ * faintly. The fine part (`BAND_SPLIT` to `BAND_HI`) has the grain of texture and is written only
+ * into texture, where it is as strong as the texture allows.
+ */
 const BAND_LO = 3;
-const BAND_HI = 26;
+const BAND_SPLIT = 26;
+const BAND_HI = 48;
 
 /** Synchronisation peaks per tile, and the standard deviation of each next to the unit-variance noise (0.225² ≈ 5% of its energy per peak). */
 const SYNC_PEAKS = 8;
@@ -52,8 +58,11 @@ const SYNC_RADIUS_MIN = 10;
 const SYNC_RADIUS_MAX = 18;
 
 export interface PixelKey {
-  /** Unit-variance tile, TILE×TILE. */
+  /** The detector's reference: the coarse and the fine tile added up, TILE×TILE. */
   tile: Float32Array;
+  /** The coarse and the fine part, each of unit variance (the embedder scales them separately). */
+  coarse: Float32Array;
+  fine: Float32Array;
   /** Tile frequencies (cycles per tile) of the synchronisation peaks. */
   sync: Array<[number, number]>;
   /** conj(FFT(tile)) restricted to the band, per fold size. */
@@ -93,32 +102,42 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
   const random = sfc32(digest[0]!, digest[1]!, digest[2]!, digest[3]!);
   for (let i = 0; i < 16; i++) random();
 
-  // White Gaussian noise, band-passed in the frequency domain.
-  const grid = new Float64Array(2 * TILE * TILE);
+  // White Gaussian noise, band-passed in the frequency domain into the two parts.
+  const white = new Float64Array(2 * TILE * TILE);
   for (let i = 0; i < TILE * TILE; i++) {
     const u = Math.max(random(), 1e-12);
-    grid[2 * i] = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * random());
+    white[2 * i] = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * random());
   }
-  fft2d(grid, TILE);
-  for (let v = 0; v < TILE; v++) {
-    const fv = v <= TILE / 2 ? v : v - TILE;
-    for (let u = 0; u < TILE; u++) {
-      const fu = u <= TILE / 2 ? u : u - TILE;
-      const radius = Math.hypot(fu, fv);
-      // Amplitude falls as 1/r: every octave carries the same energy, so the rings
-      // that survive a small thumbnail hold a fair share of the mark. Measured on
-      // 256 px JPEG thumbnails: 8/8 found, against 7/8 with 1/sqrt(r).
-      const w = bandWeight(radius, BAND_LO, BAND_HI) / Math.max(1, radius);
-      grid[2 * (v * TILE + u)]! *= w;
-      grid[2 * (v * TILE + u) + 1]! *= w;
+  fft2d(white, TILE);
+  const part = (lo: number, hi: number, slope: number): Float32Array => {
+    const grid = white.slice();
+    for (let v = 0; v < TILE; v++) {
+      const fv = v <= TILE / 2 ? v : v - TILE;
+      for (let u = 0; u < TILE; u++) {
+        const fu = u <= TILE / 2 ? u : u - TILE;
+        const radius = Math.hypot(fu, fv);
+        // Coarse part: amplitude falls as 1/r, so every octave carries the same energy and the
+        // rings that survive a small thumbnail hold a fair share of the mark (measured on 256 px
+        // JPEG thumbnails: 8/8 found, against 7/8 with 1/sqrt(r)). Fine part: flat.
+        const w = bandWeight(radius, lo, hi) / Math.max(1, radius) ** slope;
+        grid[2 * (v * TILE + u)]! *= w;
+        grid[2 * (v * TILE + u) + 1]! *= w;
+      }
     }
-  }
-  fft2d(grid, TILE, true);
-  const tile = new Float32Array(TILE * TILE);
-  let sumSq = 0;
-  for (let i = 0; i < TILE * TILE; i++) sumSq += grid[2 * i]! ** 2;
-  const norm = 1 / Math.sqrt(sumSq / (TILE * TILE));
-  for (let i = 0; i < TILE * TILE; i++) tile[i] = grid[2 * i]! * norm;
+    fft2d(grid, TILE, true);
+    const out = new Float32Array(TILE * TILE);
+    for (let i = 0; i < TILE * TILE; i++) out[i] = grid[2 * i]!;
+    return out;
+  };
+  const unit = (values: Float32Array): Float32Array => {
+    let sumSq = 0;
+    for (let i = 0; i < values.length; i++) sumSq += values[i]! ** 2;
+    const norm = 1 / Math.sqrt(sumSq / values.length);
+    for (let i = 0; i < values.length; i++) values[i]! *= norm;
+    return values;
+  };
+  const coarse = unit(part(BAND_LO, BAND_SPLIT, 1));
+  const fine = unit(part(BAND_SPLIT + 3, BAND_HI, 0));
 
   // Synchronisation peaks: directions spread over the half-turn (the other half is their mirror
   // image in a real picture's spectrum), every radius different, so one rotation and one scale
@@ -135,17 +154,22 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
       break;
     }
   }
+  // Both parts carry the peaks, so a turned copy is found from flat ground and from texture alike.
   for (const [u, v] of sync) {
     const phase = 2 * Math.PI * random();
     for (let y = 0; y < TILE; y++) {
-      for (let x = 0; x < TILE; x++) tile[y * TILE + x]! += SYNC_AMPLITUDE * Math.SQRT2 * Math.cos((2 * Math.PI * (u * x + v * y)) / TILE + phase);
+      for (let x = 0; x < TILE; x++) {
+        const wave = SYNC_AMPLITUDE * Math.SQRT2 * Math.cos((2 * Math.PI * (u * x + v * y)) / TILE + phase);
+        coarse[y * TILE + x]! += wave;
+        fine[y * TILE + x]! += wave;
+      }
     }
   }
-  sumSq = 0;
-  for (let i = 0; i < TILE * TILE; i++) sumSq += tile[i]! ** 2;
-  const renorm = 1 / Math.sqrt(sumSq / (TILE * TILE));
-  for (let i = 0; i < TILE * TILE; i++) tile[i]! *= renorm;
-  return { tile, sync, spectra: new Map(), id };
+  unit(coarse);
+  unit(fine);
+  const tile = new Float32Array(TILE * TILE);
+  for (let i = 0; i < tile.length; i++) tile[i] = coarse[i]! + fine[i]!;
+  return { tile, coarse, fine, sync, spectra: new Map(), id };
 }
 
 /** conj(FFT) of the key tile sampled on an `n`×`n` fold grid, limited to frequencies up to `maxRadius`. */
@@ -220,11 +244,100 @@ export interface EmbedOptions {
   strength?: number;
 }
 
-/** Amplitude (grey levels, standard deviation) on flat and on fully textured ground. */
-const AMP_FLAT = 1.0;
-const AMP_TEXTURE = 3.2;
-/** Local activity (mean absolute high-pass, grey levels) at which the texture amplitude is reached. */
-const ACTIVITY_FULL = 9;
+/**
+ * How strong each part of the mark is at each place (grey levels, standard
+ * deviation), from what the picture itself hides there.
+ *
+ * The coarse part stays a fraction of a grey level everywhere and is written
+ * by dithering: what lands in the file is single-level grain, never a visible
+ * blotch or step on flat colour. The fine part is written only where the
+ * picture has fine detail of its own, `FINE_SLOPE` grey levels of mark per
+ * grey level of detail: noise two fifths as strong as the texture it sits in
+ * raises that texture's contrast by about 8 %, under what the eye tells apart.
+ * A line or an edge is not texture: the detail is taken as the lowest of its
+ * neighbourhood, so flat ground beside a line, and the inside of a drawn
+ * shape, stay flat.
+ */
+const COARSE_FLOOR = 0.3;
+const COARSE_SLOPE = 0.05;
+const COARSE_CEIL = 0.8;
+const FINE_SLOPE = 0.4;
+const FINE_CEIL = 4;
+/** Detail under this (grey levels) is sensor grain or compression residue, not texture. */
+const DETAIL_FREE = 0.8;
+
+/** Lowest value within `radius` cells, separable. */
+function minFilter(src: Float32Array, width: number, height: number, radius: number): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let low = Infinity;
+      const to = Math.min(width - 1, x + radius);
+      for (let k = Math.max(0, x - radius); k <= to; k++) if (src[row + k]! < low) low = src[row + k]!;
+      tmp[row + x] = low;
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    const from = Math.max(0, y - radius);
+    const to = Math.min(height - 1, y + radius);
+    for (let x = 0; x < width; x++) {
+      let low = Infinity;
+      for (let k = from; k <= to; k++) if (tmp[k * width + x]! < low) low = tmp[k * width + x]!;
+      out[y * width + x] = low;
+    }
+  }
+  return out;
+}
+
+/**
+ * The amplitude map on a grid `factor` times coarser than the picture (the map
+ * is smooth; the embedder reads it bilinearly).
+ */
+function amplitudeMap(image: RgbaImage, factor: number): { coarse: Float32Array; fine: Float32Array; width: number; height: number } {
+  const { data, width, height } = image;
+  const mw = Math.ceil(width / factor);
+  const mh = Math.ceil(height / factor);
+  const mean = new Float32Array(mw * mh);
+  // Detail finer than a cell: mean absolute deviation inside it.
+  const fine = new Float32Array(mw * mh);
+  const cell = new Float32Array(factor * factor);
+  for (let my = 0; my < mh; my++) {
+    const yEnd = Math.min(height, (my + 1) * factor);
+    for (let mx = 0; mx < mw; mx++) {
+      const xEnd = Math.min(width, (mx + 1) * factor);
+      let sum = 0;
+      let n = 0;
+      for (let y = my * factor; y < yEnd; y++) {
+        let p = 4 * (y * width + mx * factor);
+        for (let x = mx * factor; x < xEnd; x++, p += 4) {
+          const v = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
+          cell[n++] = v;
+          sum += v;
+        }
+      }
+      const m = sum / n;
+      let deviation = 0;
+      for (let k = 0; k < n; k++) deviation += Math.abs(cell[k]! - m);
+      mean[my * mw + mx] = m;
+      fine[my * mw + mx] = deviation / n;
+    }
+  }
+  // Detail of the two finest octaves only: what has the grain of the fine part and can hide it.
+  const smooth = boxBlur(mean, mw, mh, 1);
+  for (let i = 0; i < fine.length; i++) fine[i] = fine[i]! + Math.abs(mean[i]! - smooth[i]!);
+  // A line answers within two cells of itself; the lowest value within four cells is then that of
+  // the flat ground beside it. Texture has no flat ground that near, and keeps its value.
+  const hidden = boxBlur(minFilter(boxBlur(fine, mw, mh, 1), mw, mh, 4), mw, mh, 2);
+  const coarse = new Float32Array(hidden.length);
+  for (let i = 0; i < hidden.length; i++) {
+    const detail = Math.max(0, hidden[i]! - DETAIL_FREE);
+    coarse[i] = Math.min(COARSE_CEIL, COARSE_FLOOR + COARSE_SLOPE * detail);
+    hidden[i] = Math.min(FINE_CEIL, FINE_SLOPE * detail);
+  }
+  return { coarse, fine: hidden, width: mw, height: mh };
+}
 
 /**
  * Adds the mark to `image` in place. Fully transparent pixels are left alone.
@@ -234,50 +347,79 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
   const { data, width, height } = image;
   const short = Math.min(width, height);
   const strength = options.strength ?? 1;
-  const y = luminance(image);
-  const scale = Math.max(1, Math.round(short / 512));
-  const smooth = boxBlur(y, width, height, 2 * scale);
-  const detail = new Float32Array(y.length);
-  for (let i = 0; i < y.length; i++) detail[i] = Math.abs(y[i]! - smooth[i]!);
-  const activity = boxBlur(detail, width, height, 3 * scale);
+  const factor = Math.max(1, Math.round(short / 512));
+  const amplitude = amplitudeMap(image, factor);
 
   // Tile phase per column / row: the period is short / TILES_PER_SHORT_SIDE pixels.
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
   const x0 = new Int32Array(width);
   const xw = new Float32Array(width);
+  // Where each column reads the amplitude map.
+  const ax = new Int32Array(width);
+  const aw = new Float32Array(width);
   for (let x = 0; x < width; x++) {
     const pos = (x * cellsPerPixel) % TILE;
     x0[x] = Math.floor(pos);
     xw[x] = pos - x0[x]!;
+    const at = Math.min(amplitude.width - 1, Math.max(0, (x + 0.5) / factor - 0.5));
+    ax[x] = Math.min(amplitude.width - 2, Math.floor(at));
+    aw[x] = amplitude.width > 1 ? at - ax[x]! : 0;
+    if (amplitude.width === 1) ax[x] = 0;
   }
+  const coarseRow = new Float32Array(TILE + 1);
+  const fineRow = new Float32Array(TILE + 1);
+  const coarseAmp = new Float32Array(amplitude.width + 1);
+  const fineAmp = new Float32Array(amplitude.width + 1);
   let squared = 0;
   let touched = 0;
+  // The dither: one draw per pixel, the same for every run on the same picture.
+  let seed = (width * 73856093) ^ (height * 19349663);
   for (let py = 0; py < height; py++) {
     const pos = (py * cellsPerPixel) % TILE;
     const y0 = Math.floor(pos);
     const wy = pos - y0;
     const rowA = y0 * TILE;
     const rowB = ((y0 + 1) % TILE) * TILE;
-    for (let px = 0; px < width; px++) {
-      const i = py * width + px;
-      const p = 4 * i;
+    for (let c = 0; c < TILE; c++) {
+      coarseRow[c] = key.coarse[rowA + c]! * (1 - wy) + key.coarse[rowB + c]! * wy;
+      fineRow[c] = key.fine[rowA + c]! * (1 - wy) + key.fine[rowB + c]! * wy;
+    }
+    coarseRow[TILE] = coarseRow[0]!;
+    fineRow[TILE] = fineRow[0]!;
+    const at = Math.min(amplitude.height - 1, Math.max(0, (py + 0.5) / factor - 0.5));
+    const ay = Math.min(Math.max(0, amplitude.height - 2), Math.floor(at));
+    const wa = amplitude.height > 1 ? at - ay : 0;
+    const mapA = ay * amplitude.width;
+    const mapB = Math.min(amplitude.height - 1, ay + 1) * amplitude.width;
+    for (let c = 0; c < amplitude.width; c++) {
+      coarseAmp[c] = strength * (amplitude.coarse[mapA + c]! * (1 - wa) + amplitude.coarse[mapB + c]! * wa);
+      fineAmp[c] = strength * (amplitude.fine[mapA + c]! * (1 - wa) + amplitude.fine[mapB + c]! * wa);
+    }
+    coarseAmp[amplitude.width] = coarseAmp[amplitude.width - 1]!;
+    fineAmp[amplitude.width] = fineAmp[amplitude.width - 1]!;
+    let p = 4 * py * width;
+    for (let px = 0; px < width; px++, p += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
       if (data[p + 3] === 0) continue;
-      const cx = x0[px]!;
-      const cx1 = (cx + 1) % TILE;
-      const wx = xw[px]!;
-      const top = key.tile[rowA + cx]! * (1 - wx) + key.tile[rowA + cx1]! * wx;
-      const bottom = key.tile[rowB + cx]! * (1 - wx) + key.tile[rowB + cx1]! * wx;
-      const pattern = top * (1 - wy) + bottom * wy;
-      const amp = AMP_FLAT + (AMP_TEXTURE - AMP_FLAT) * Math.min(1, activity[i]! / ACTIVITY_FULL);
-      const delta = Math.round(strength * amp * pattern);
-      if (delta === 0) { touched++; continue; }
-      for (let c = 0; c < 3; c++) {
-        const before = data[p + c]!;
-        const after = Math.min(255, Math.max(0, before + delta));
-        data[p + c] = after;
-        if (c === 1) squared += (after - before) ** 2;
-      }
       touched++;
+      const cx = x0[px]!;
+      const wx = xw[px]!;
+      const ac = ax[px]!;
+      const wa2 = aw[px]!;
+      const change =
+        (coarseAmp[ac]! * (1 - wa2) + coarseAmp[ac + 1]! * wa2) * (coarseRow[cx]! * (1 - wx) + coarseRow[cx + 1]! * wx) +
+        (fineAmp[ac]! * (1 - wa2) + fineAmp[ac + 1]! * wa2) * (fineRow[cx]! * (1 - wx) + fineRow[cx + 1]! * wx);
+      // Dithered rounding: the mean change is the wanted one even where that is a fraction of a level.
+      const delta = Math.floor(change + (seed >>> 8) / 16777216);
+      if (delta === 0) continue;
+      const r = data[p]! + delta;
+      const g = data[p + 1]! + delta;
+      const b = data[p + 2]! + delta;
+      const before = data[p + 1]!;
+      data[p] = r < 0 ? 0 : r > 255 ? 255 : r;
+      data[p + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+      data[p + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+      squared += (data[p + 1]! - before) ** 2;
     }
   }
   const mse = touched ? squared / touched : 0;
@@ -311,8 +453,8 @@ export function pixelMarkPlane(width: number, height: number, key: PixelKey, til
       const cx = x0[px]!;
       const cx1 = (cx + 1) % TILE;
       const wx = xw[px]!;
-      const top = key.tile[rowA + cx]! * (1 - wx) + key.tile[rowA + cx1]! * wx;
-      const bottom = key.tile[rowB + cx]! * (1 - wx) + key.tile[rowB + cx1]! * wx;
+      const top = key.coarse[rowA + cx]! * (1 - wx) + key.coarse[rowA + cx1]! * wx;
+      const bottom = key.coarse[rowB + cx]! * (1 - wx) + key.coarse[rowB + cx1]! * wx;
       plane[py * width + px] = top * (1 - wy) + bottom * wy;
     }
   }
@@ -340,14 +482,17 @@ export interface PixelMarkResult {
  * test looks at 9 shifts of a handful of hypotheses; the search looks at every
  * shift of the grids the synchronisation peaks propose, so its cut is higher.
  *
- * Measured (docs/MEASURED.md) on 802
- * unmarked pictures (as they are and inside a page, three keys, 3,204 scores):
- * no detection, highest score 6.61. An exponential fit to the top tenth of
- * those scores puts the chance of an unmarked picture passing the search cut
- * at about 3 in a million per key (an extrapolation, not a count).
+ * Measured (docs/MEASURED.md) on 1,083 scores of unmarked pictures (as they are
+ * and inside a page): no detection, highest score 6.78, 99 % under 6.0. An
+ * exponential fit to the top tenth of those scores puts the chance of an
+ * unmarked picture passing 8 at about 1 in ten million per key (an
+ * extrapolation, not a count; the two highest scores sit above the fit).
  */
 export const ALIGNED_CUT = 6.5;
-export const SEARCH_CUT = 7.5;
+export const SEARCH_CUT = 8;
+
+/** Shorter sides (pixels) pictures are generated in; used when a copy is an unscaled piece of one. */
+const USUAL_SHORT_SIDES = [512, 720, 768, 832, 864, 896, 1024, 1080, 1152, 1280, 1344, 1536, 2048];
 
 /** Aspect ratios pictures are generated in; used when a copy was stretched. */
 const KNOWN_ASPECTS = [1, 3 / 2, 2 / 3, 4 / 3, 3 / 4, 16 / 9, 9 / 16, 5 / 4, 4 / 5, 21 / 9, 2, 1 / 2, 3, 1 / 3];
@@ -411,7 +556,7 @@ interface FoldPeak {
  * noise from rings that hold no mark any more, so each fold is scored per
  * band and the best band counts.
  */
-const NESTED_BANDS = [7, 11, 17, BAND_HI + 2];
+const NESTED_BANDS = [7, 11, 17, BAND_SPLIT + 2, BAND_HI + 2];
 
 interface BandPlan {
   /** In-band bins of an n×n spectrum, ordered by radius. */
@@ -420,6 +565,8 @@ interface BandPlan {
   fv: Int16Array;
   /** For each nested band: how many leading bins belong to it. */
   ends: number[];
+  /** The bin ranges a fold is scored on: each nested band from the first bin, and the fine part alone. */
+  ranges: Array<[number, number]>;
   /** conj(key spectrum) at those bins. */
   keyRe: Float64Array;
   keyIm: Float64Array;
@@ -447,14 +594,29 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
   }
   bins.sort((p, q) => p.r - q.r);
   const edges = NESTED_BANDS.filter((edge, at) => edge < n / 2 || at === 0 || NESTED_BANDS[at - 1]! < n / 2 - 1);
+  const fineFrom = bins.findIndex((b) => b.r > BAND_SPLIT + 2);
   const plan: BandPlan = {
+    ranges: [],
     index: Int32Array.from(bins, (b) => b.i),
     fu: Int16Array.from(bins, (b) => b.fu),
     fv: Int16Array.from(bins, (b) => b.fv),
     ends: edges.map((edge) => bins.filter((b) => b.r <= edge).length).filter((end, at, all) => end > 0 && end !== all[at - 1]),
-    keyRe: Float64Array.from(bins, (b) => spectrum[2 * b.i]!),
-    keyIm: Float64Array.from(bins, (b) => spectrum[2 * b.i + 1]!),
+    keyRe: new Float64Array(bins.length),
+    keyIm: new Float64Array(bins.length),
   };
+  // A fold bin gathers the pixels of one cell, so what it holds sits half a cell further on than
+  // the tile sample of that cell. Half a cell is a sixth of a wave at the fine end of the band:
+  // the reference is moved to meet it.
+  bins.forEach((b, k) => {
+    const angle = (-Math.PI * (b.fu + b.fv)) / TILE;
+    const re = spectrum[2 * b.i]!;
+    const im = spectrum[2 * b.i + 1]!;
+    plan.keyRe[k] = re * Math.cos(angle) - im * Math.sin(angle);
+    plan.keyIm[k] = re * Math.sin(angle) + im * Math.cos(angle);
+  });
+  plan.ranges = plan.ends.map((end) => [0, end] as [number, number]);
+  // In a textured picture the coarse rings hold almost no mark; read with them, the fine part drowns.
+  if (fineFrom > 0 && bins.length - fineFrom > 200) plan.ranges.push([fineFrom, bins.length]);
   plans.set(n, plan);
   return plan;
 }
@@ -527,6 +689,8 @@ interface FoldScratch {
   im: Float64Array;
   re2: Float64Array;
   im2: Float64Array;
+  sums: Float64Array;
+  energies: Float64Array;
   colBin: Int32Array;
 }
 
@@ -541,6 +705,8 @@ function foldScratch(width: number): FoldScratch {
     im: new Float64Array(cells),
     re2: new Float64Array(cells),
     im2: new Float64Array(cells),
+    sums: new Float64Array(cells + 1),
+    energies: new Float64Array(cells + 1),
     colBin: new Int32Array(width),
   };
 }
@@ -557,20 +723,24 @@ function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number): FoldPea
   let bestShift: [number, number] = [0, 0];
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
+      // Running sums over the bins in order; a range is a difference of two of them.
+      const sums = scratch.sums;
+      const energies = scratch.energies;
       let sum = 0;
       let energy = 0;
-      let from = 0;
-      for (const end of plan.ends) {
-        for (let k = from; k < end; k++) {
-          if (dx === 0 && dy === 0) sum += re[k]!;
-          else {
-            const angle = (2 * Math.PI * (plan.fu[k]! * dx + plan.fv[k]! * dy)) / n;
-            sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
-          }
-          energy += re[k]! * re[k]! + im[k]! * im[k]!;
+      sums[0] = energies[0] = 0;
+      for (let k = 0; k < plan.index.length; k++) {
+        if (dx === 0 && dy === 0) sum += re[k]!;
+        else {
+          const angle = (2 * Math.PI * (plan.fu[k]! * dx + plan.fv[k]! * dy)) / n;
+          sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
         }
-        from = end;
-        const score = sum / Math.sqrt(energy + 1e-30);
+        energy += re[k]! * re[k]! + im[k]! * im[k]!;
+        sums[k + 1] = sum;
+        energies[k + 1] = energy;
+      }
+      for (const [from, to] of plan.ranges) {
+        const score = (sums[to]! - sums[from]!) / Math.sqrt(energies[to]! - energies[from]! + 1e-30);
         if (score > best) { best = score; bestShift = [dx, dy]; }
       }
     }
@@ -600,11 +770,12 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
   }
   let bestScore = -Infinity;
   let bestShift: [number, number] = [0, 0];
-  const ends = plan.ends.slice(0, bands);
-  for (const end of ends) {
+  let bestRange: [number, number] = [0, 0];
+  const ranges = bands >= plan.ends.length ? plan.ranges : plan.ranges.slice(0, bands);
+  for (const [from, end] of ranges) {
     surface.fill(0, 0, 2 * n * n);
     let energy = 0;
-    for (let k = 0; k < end; k++) {
+    for (let k = from; k < end; k++) {
       surface[2 * plan.index[k]!] = re[k]!;
       surface[2 * plan.index[k]! + 1] = im[k]!;
       energy += re[k]! * re[k]! + im[k]! * im[k]!;
@@ -618,7 +789,26 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
       if (surface[2 * i]! > best) { best = surface[2 * i]!; at = i; }
     }
     const score = best / spread;
-    if (score > bestScore) { bestScore = score; bestShift = [at % n, Math.floor(at / n)]; }
+    if (score > bestScore) { bestScore = score; bestShift = [at % n, Math.floor(at / n)]; bestRange = [from, end]; }
+  }
+  // The surface is known at whole bins; the true offset falls between them, and half a bin is a
+  // sixth of a wave at the fine end of the band. Around the peak the correlation is summed
+  // directly at quarter-bin steps.
+  const [from, end] = bestRange;
+  let energy = 0;
+  for (let k = from; k < end; k++) energy += re[k]! * re[k]! + im[k]! * im[k]!;
+  const norm = 1 / Math.sqrt(energy + 1e-30);
+  const [sx, sy] = bestShift;
+  for (let dy = -0.5; dy <= 0.5; dy += 0.25) {
+    for (let dx = -0.5; dx <= 0.5; dx += 0.25) {
+      if (dx === 0 && dy === 0) continue;
+      let sum = 0;
+      for (let k = from; k < end; k++) {
+        const angle = (2 * Math.PI * (plan.fu[k]! * (sx + dx) + plan.fv[k]! * (sy + dy))) / n;
+        sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
+      }
+      if (sum * norm > bestScore) { bestScore = sum * norm; bestShift = [sx + dx, sy + dy]; }
+    }
   }
   return { score: bestScore, shift: bestShift };
 }
@@ -659,10 +849,29 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   }
   if (options.alignedOnly) return { ...none, score: Math.max(0, aligned.score) };
 
+  // 1b. A piece cut out of a picture of a usual size and not scaled: the period is the picture's,
+  // only the offset is unknown. The fine part of the mark is read in full, which the next two
+  // steps (grids found to about a bin) cannot always do.
+  let cut = { score: -Infinity, period: 0 };
+  for (const short of USUAL_SHORT_SIDES) {
+    const period = short / TILES_PER_SHORT_SIDE / w.factor;
+    if (period < 96 || period > 2 * Math.max(w.width, w.height)) continue;
+    const plan = bandPlan(key, 128);
+    crossSpectrum(w, plan, [1 / period, 0], [0, 1 / period], 128, scratch);
+    const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
+    if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
+  }
+  if (cut.score >= SEARCH_CUT) {
+    return { detected: true, score: cut.score, mode: "search", period: [cut.period, cut.period], rotation: 0, mirrored: false, keyId: key.id };
+  }
+
   // 2. Unknown geometry (crop, screen capture, rotation, mirror, stretch): the
   // synchronisation peaks give the tile grid, the fold along it gives the verdict.
   const coarse = whiten(image, 448);
-  const found = searchByPeaks(coarse, key, scratch);
+  // The peaks are looked for in a reduced picture; the grid they give is then checked on one
+  // sharp enough to still hold the fine part of the mark.
+  const sharp = w.factor === 1 ? w : whiten(image, 1100);
+  const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse);
   if (found && found.score >= SEARCH_CUT) {
     return {
       detected: true,
@@ -674,7 +883,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
       keyId: key.id,
     };
   }
-  if (options.fast) return { ...none, score: Math.max(0, aligned.score, found?.score ?? 0) };
+  if (options.fast) return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0) };
 
   // 3. Too weak for the peaks (a small or heavily recompressed crop that was not
   // turned): scan the period on the lowest rings, which gather the whole mark.
@@ -706,7 +915,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   if (scanned.score >= SEARCH_CUT) {
     return { detected: true, score: scanned.score, mode: "search", period: [scanned.period, scanned.period], rotation: 0, mirrored: false, keyId: key.id };
   }
-  return { ...none, score: Math.max(0, aligned.score, found?.score ?? 0, scanned.score) };
+  return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0, scanned.score) };
 }
 
 // ─── Geometry from the synchronisation peaks ──────────────────────────────────
@@ -1035,7 +1244,33 @@ function verifyGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, grid: Grid
   };
 }
 
-function searchByPeaks(w: Whitened, key: PixelKey, scratch: FoldScratch): PeakSearchResult | null {
+/** A grid is worth refining from this score: above what most unmarked pictures reach on any grid. */
+const REFINE_FROM = 4.5;
+
+function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: GridCandidate, first: PeakSearchResult): PeakSearchResult {
+  let best = first;
+  let grid = start;
+  for (const [scaleStep, angleStep] of [[0.003, 0.0025], [0.001, 0.0008]] as const) {
+    let improved = true;
+    for (let round = 0; round < 3 && improved; round++) {
+      improved = false;
+      for (const [ds, da] of [[scaleStep, 0], [-scaleStep, 0], [0, angleStep], [0, -angleStep]] as const) {
+        const c = Math.cos(da) * (1 + ds);
+        const s = Math.sin(da) * (1 + ds);
+        const trial: GridCandidate = {
+          score: grid.score,
+          fu: [grid.fu[0] * c - grid.fu[1] * s, grid.fu[0] * s + grid.fu[1] * c],
+          fv: [grid.fv[0] * c - grid.fv[1] * s, grid.fv[0] * s + grid.fv[1] * c],
+        };
+        const result = verifyGrid(w, key, scratch, trial);
+        if (result.score > best.score) { best = result; grid = trial; improved = true; }
+      }
+    }
+  }
+  return best;
+}
+
+function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w): PeakSearchResult | null {
   if (key.sync.length < SYNC_PEAKS - 1) return null;
   const spectrum = peakSpectrum(w);
   const maxPeriod = Math.max(w.width, w.height) * 1.5;
@@ -1045,7 +1280,15 @@ function searchByPeaks(w: Whitened, key: PixelKey, scratch: FoldScratch): PeakSe
     for (const candidate of candidates) {
       const fitted = fitGrid(spectrum, key.sync, candidate);
       for (const grid of fitted ? [fitted] : [candidate]) {
-        const result = verifyGrid(w, key, scratch, grid);
+        // Cycles per pixel of the reduced picture, in pixels of the sharp one.
+        const ratio = sharp.factor / w.factor;
+        const onSharp: GridCandidate = { score: grid.score, fu: [grid.fu[0] * ratio, grid.fu[1] * ratio], fv: [grid.fv[0] * ratio, grid.fv[1] * ratio] };
+        let result = verifyGrid(sharp, key, scratch, onSharp);
+        // The peaks give the grid to about a bin of the spectrum; the fine part of the mark only
+        // adds up when the grid is right to a fraction of a percent. A grid that already shows the
+        // mark faintly is nudged in scale and angle to where it shows best.
+        if (result.score >= REFINE_FROM) result = refineGrid(sharp, key, scratch, onSharp, result);
+        result.period = [result.period[0] / ratio, result.period[1] / ratio];
         result.sync = constellationScore(spectrum, key.sync, grid.fu, grid.fv);
         if (!best || result.score > best.score) best = result;
       }

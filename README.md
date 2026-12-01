@@ -62,7 +62,7 @@ A mark says one thing: this was marked with this key. No payload. Reading or for
 
 | Mark    |                                                                                              |
 | ------- | -------------------------------------------------------------------------------------------- |
-| Picture | Keyed noise tile in the luminance; scale, crop, rotation, mirroring, screen captures, masks  |
+| Picture | Keyed tile, faint on flat colour and strong in texture; crop, rotation, mirroring, JPEG      |
 | Video   | The same tile on every frame; H.264/HEVC/VP9 re-encodes, reduction, crop, screen recording   |
 | Sound   | Keyed sequence under the sound; MP3/AAC/Opus, resampling, trimming, noise, mixing, echo      |
 | Sound   | Keyed balance of neighbouring bands; another tempo, another speed (partly, see Limits)       |

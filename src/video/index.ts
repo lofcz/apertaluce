@@ -22,8 +22,11 @@ export interface FrameOverlayOptions {
   tilesPerShortSide?: number;
 }
 
-/** Tuned on H.264 re-encodes (bench/video.ts). */
-export const FRAME_MARK_AMPLITUDE = 3;
+/**
+ * Tuned on H.264 re-encodes (bench/video.ts). At 3 the pattern showed as a film over flat
+ * areas of the frame; 2 is the lowest amplitude the bench was run at.
+ */
+export const FRAME_MARK_AMPLITUDE = 2;
 export const FRAME_MARK_TILES = 4;
 
 /**
