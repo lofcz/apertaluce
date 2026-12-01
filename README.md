@@ -62,7 +62,7 @@ A mark says one thing: this was marked with this key. No payload. Reading or for
 
 | Mark    |                                                                                              |
 | ------- | -------------------------------------------------------------------------------------------- |
-| Picture | Keyed tile, faint on flat colour and strong in texture; crop, rotation, mirroring, JPEG      |
+| Picture | Keyed tile: faint on flat colour, strong in texture and on strokes; crop, turn, screen capture |
 | Video   | The same tile on every frame; H.264/HEVC/VP9 re-encodes, reduction, crop, screen recording   |
 | Sound   | Keyed sequence under the sound; MP3/AAC/Opus, resampling, trimming, noise, mixing, echo      |
 | Sound   | Keyed balance of neighbouring bands; another tempo, another speed (partly, see Limits)       |
@@ -112,7 +112,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 
 | Mark             | Hosts             | Held                                                           | Unmarked |
 | ---------------- | ----------------- | -------------------------------------------------------------- | -------- |
-| Picture          | 60 pictures       | Rotation, mirror, scale, JPEG 50, quarter crop (51/60)         | 0/3,204  |
+| Picture          | 29 pictures       | JPEG 50, half size, crop, turn, mirror, screen capture to 0.5  | 0/2,174  |
 | Video            | 10 clips          | CRF 38, 240p, HEVC, VP9, quarter crop, screen recording        | 0/30     |
 | Sound, sequence  | 4 speech pieces   | MP3 32, Opus 12, telephone band, 1 s excerpt, noise at 10 dB   | 0/12     |
 | Sound, balance   | 3 speech pieces   | 10% faster with pitch kept, 5% faster                          | 0/9      |
@@ -122,7 +122,8 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 - Nobody has listened to marked sound or watched marked video under controlled conditions. The levels come from masking rules and the numbers above.
 - Sound 1% faster, 25% faster, or shifted in pitch alone is not recognised.
 - The sound bench covers speech. Music has not been measured.
-- Under about a second of sound, or about 200 pixels of picture, there is too little mark to read.
+- Under about a second of sound there is too little mark to read.
+- The picture mark is faint on purpose: flat colour gets single levels of grain. A thumbnail of 400 px or less, a reduction to 0.4 with JPEG on top, or a flat drawing reduced and saved as WebP is not recognised. Whole pictures made small are what the fingerprint is for.
 - Whoever holds the key can mark anything. The mark proves the key was used, not who used it.
 
 ## Develop

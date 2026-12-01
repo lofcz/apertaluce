@@ -30,7 +30,7 @@ export interface RgbaImage {
 }
 
 /** Bump when the tile layout changes; old keys keep detecting old pictures. */
-export const PIXEL_MARK_SCHEME = 2;
+export const PIXEL_MARK_SCHEME = 3;
 
 /** Canonical tile resolution (cells per side). */
 const TILE = 128;
@@ -46,9 +46,20 @@ const BAND_LO = 3;
 const BAND_SPLIT = 26;
 const BAND_HI = 48;
 
-/** Synchronisation peaks per tile, and the standard deviation of each next to the unit-variance noise (0.225² ≈ 5% of its energy per peak). */
+/**
+ * Synchronisation peaks: plain sinusoids in the tile, sharp points in a copy's spectrum that
+ * turn and scale with it. Each part of the mark has its own eight. Those of the coarse part
+ * survive a reduction to a third; they hold two thirds of that part's energy
+ * (`COARSE_SYNC` each, next to unit-variance noise), because a faint pattern is found by its
+ * peaks or not at all. Those of the fine part (`FINE_SYNC` each) sit at the grain of texture
+ * and are as strong as the texture lets the fine part be: a copy that is not much reduced is
+ * found by them even when the picture is texture all over.
+ */
 const SYNC_PEAKS = 8;
-const SYNC_AMPLITUDE = 0.225;
+const COARSE_SYNC = 0.5;
+const FINE_SYNC = 0.225;
+const FINE_SYNC_RADIUS_MIN = 30;
+const FINE_SYNC_RADIUS_MAX = 44;
 /**
  * Their radii in cycles per tile: low enough to survive a reduction to a third, high enough to stay
  * clear of picture structure. Measured on textured illustrations (docs/MEASURED.md): at
@@ -63,7 +74,7 @@ export interface PixelKey {
   /** The coarse and the fine part, each of unit variance (the embedder scales them separately). */
   coarse: Float32Array;
   fine: Float32Array;
-  /** Tile frequencies (cycles per tile) of the synchronisation peaks. */
+  /** Tile frequencies (cycles per tile) of the synchronisation peaks: the coarse part's eight, then the fine part's. */
   sync: Array<[number, number]>;
   /** conj(FFT(tile)) restricted to the band, per fold size. */
   spectra: Map<number, Float64Array>;
@@ -142,29 +153,34 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
   // Synchronisation peaks: directions spread over the half-turn (the other half is their mirror
   // image in a real picture's spectrum), every radius different, so one rotation and one scale
   // fit the constellation, and its mirror image fits only a mirrored picture.
-  const sync: Array<[number, number]> = [];
-  for (let i = 0; i < SYNC_PEAKS; i++) {
-    for (let attempt = 0; attempt < 50; attempt++) {
-      const angle = ((i + 0.15 + 0.7 * random()) * Math.PI) / SYNC_PEAKS;
-      const radius = SYNC_RADIUS_MIN + ((i * 5) % SYNC_PEAKS + random()) * ((SYNC_RADIUS_MAX - SYNC_RADIUS_MIN) / SYNC_PEAKS);
-      const u = Math.round(radius * Math.cos(angle));
-      const v = Math.round(radius * Math.sin(angle));
-      if (sync.some(([pu, pv]) => (pu === u && pv === v) || (pu === -u && pv === -v) || Math.abs(Math.hypot(pu, pv) - Math.hypot(u, v)) < 0.35)) continue;
-      sync.push([u, v]);
-      break;
-    }
-  }
-  // Both parts carry the peaks, so a turned copy is found from flat ground and from texture alike.
-  for (const [u, v] of sync) {
-    const phase = 2 * Math.PI * random();
-    for (let y = 0; y < TILE; y++) {
-      for (let x = 0; x < TILE; x++) {
-        const wave = SYNC_AMPLITUDE * Math.SQRT2 * Math.cos((2 * Math.PI * (u * x + v * y)) / TILE + phase);
-        coarse[y * TILE + x]! += wave;
-        fine[y * TILE + x]! += wave;
+  const constellation = (radiusMin: number, radiusMax: number): Array<[number, number]> => {
+    const points: Array<[number, number]> = [];
+    for (let i = 0; i < SYNC_PEAKS; i++) {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const angle = ((i + 0.15 + 0.7 * random()) * Math.PI) / SYNC_PEAKS;
+        const radius = radiusMin + ((i * 5) % SYNC_PEAKS + random()) * ((radiusMax - radiusMin) / SYNC_PEAKS);
+        const u = Math.round(radius * Math.cos(angle));
+        const v = Math.round(radius * Math.sin(angle));
+        if (points.some(([pu, pv]) => (pu === u && pv === v) || (pu === -u && pv === -v) || Math.abs(Math.hypot(pu, pv) - Math.hypot(u, v)) < 0.35)) continue;
+        points.push([u, v]);
+        break;
       }
     }
-  }
+    return points;
+  };
+  const addPeaks = (target: Float32Array, points: Array<[number, number]>, amplitude: number) => {
+    for (const [u, v] of points) {
+      const phase = 2 * Math.PI * random();
+      for (let y = 0; y < TILE; y++) {
+        for (let x = 0; x < TILE; x++) target[y * TILE + x]! += amplitude * Math.SQRT2 * Math.cos((2 * Math.PI * (u * x + v * y)) / TILE + phase);
+      }
+    }
+  };
+  const coarseSync = constellation(SYNC_RADIUS_MIN, SYNC_RADIUS_MAX);
+  const fineSync = constellation(FINE_SYNC_RADIUS_MIN, FINE_SYNC_RADIUS_MAX);
+  addPeaks(coarse, coarseSync, COARSE_SYNC);
+  addPeaks(fine, fineSync, FINE_SYNC);
+  const sync = [...coarseSync, ...fineSync];
   unit(coarse);
   unit(fine);
   const tile = new Float32Array(TILE * TILE);
@@ -258,13 +274,22 @@ export interface EmbedOptions {
  * neighbourhood, so flat ground beside a line, and the inside of a drawn
  * shape, stay flat.
  */
-const COARSE_FLOOR = 0.3;
+const COARSE_FLOOR = 0.44;
 const COARSE_SLOPE = 0.05;
 const COARSE_CEIL = 0.8;
 const FINE_SLOPE = 0.4;
 const FINE_CEIL = 4;
 /** Detail under this (grey levels) is sensor grain or compression residue, not texture. */
 const DETAIL_FREE = 0.8;
+/**
+ * On the stroke of a line or an edge itself (never beside it): a share of how far the pixels
+ * there differ from their surroundings, counted above `EDGE_FREE` grey levels and up to
+ * `EDGE_CEIL`. The coarse part gets `EDGE_COARSE` of it.
+ */
+const EDGE_SHARE = 0.12;
+const EDGE_FREE = 6;
+const EDGE_CEIL = 3;
+const EDGE_COARSE = 0.8;
 
 /** Lowest value within `radius` cells, separable. */
 function minFilter(src: Float32Array, width: number, height: number, radius: number): Float32Array {
@@ -291,21 +316,65 @@ function minFilter(src: Float32Array, width: number, height: number, radius: num
   return out;
 }
 
+/** 3×3 mean, separable; at the border, of the cells that exist. */
+function blur3(src: Float32Array, width: number, height: number): Float32Array {
+  const tmp = new Float32Array(src.length);
+  const out = new Float32Array(src.length);
+  const third = 1 / 3;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    if (width === 1) { tmp[row] = src[row]!; continue; }
+    tmp[row] = (src[row]! + src[row + 1]!) * 0.5;
+    for (let i = row + 1, end = row + width - 1; i < end; i++) tmp[i] = (src[i - 1]! + src[i]! + src[i + 1]!) * third;
+    tmp[row + width - 1] = (src[row + width - 2]! + src[row + width - 1]!) * 0.5;
+  }
+  if (height === 1) return tmp;
+  for (let x = 0; x < width; x++) {
+    out[x] = (tmp[x]! + tmp[width + x]!) * 0.5;
+    const last = (height - 1) * width + x;
+    out[last] = (tmp[last - width]! + tmp[last]!) * 0.5;
+  }
+  for (let y = 1; y < height - 1; y++) {
+    for (let i = y * width, end = i + width; i < end; i++) out[i] = (tmp[i - width]! + tmp[i]! + tmp[i + width]!) * third;
+  }
+  return out;
+}
+
 /**
- * The amplitude map on a grid `factor` times coarser than the picture (the map
- * is smooth; the embedder reads it bilinearly).
+ * The two amplitude maps on a grid of cells, `factor` pixels a side (the maps
+ * are smooth, or follow a stroke cell by cell; every pixel takes its cell's
+ * value). `strength` is folded in.
  */
-function amplitudeMap(image: RgbaImage, factor: number): { coarse: Float32Array; fine: Float32Array; width: number; height: number } {
+function amplitudeMap(image: RgbaImage, factor: number, strength: number): { coarse: Float32Array; fine: Float32Array; width: number; height: number } {
   const { data, width, height } = image;
   const mw = Math.ceil(width / factor);
   const mh = Math.ceil(height / factor);
   const mean = new Float32Array(mw * mh);
   // Detail finer than a cell: mean absolute deviation inside it.
   const fine = new Float32Array(mw * mh);
+  const fullW = Math.floor(width / factor);
+  const fullH = Math.floor(height / factor);
+  if (factor === 2) {
+    // The usual case (pictures of about a megapixel), unrolled.
+    const down = 4 * width;
+    for (let my = 0; my < fullH; my++) {
+      let p = 8 * my * width;
+      for (let i = my * mw, end = i + fullW; i < end; i++, p += 8) {
+        const a = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
+        const b = 0.299 * data[p + 4]! + 0.587 * data[p + 5]! + 0.114 * data[p + 6]!;
+        const c = 0.299 * data[p + down]! + 0.587 * data[p + down + 1]! + 0.114 * data[p + down + 2]!;
+        const d = 0.299 * data[p + down + 4]! + 0.587 * data[p + down + 5]! + 0.114 * data[p + down + 6]!;
+        const m = (a + b + c + d) * 0.25;
+        mean[i] = m;
+        fine[i] = (Math.abs(a - m) + Math.abs(b - m) + Math.abs(c - m) + Math.abs(d - m)) * 0.25;
+      }
+    }
+  }
   const cell = new Float32Array(factor * factor);
   for (let my = 0; my < mh; my++) {
     const yEnd = Math.min(height, (my + 1) * factor);
-    for (let mx = 0; mx < mw; mx++) {
+    // After the unrolled pass only the cells cut by the right and bottom border are left.
+    for (let mx = factor === 2 && my < fullH ? fullW : 0; mx < mw; mx++) {
       const xEnd = Math.min(width, (mx + 1) * factor);
       let sum = 0;
       let n = 0;
@@ -325,18 +394,39 @@ function amplitudeMap(image: RgbaImage, factor: number): { coarse: Float32Array;
     }
   }
   // Detail of the two finest octaves only: what has the grain of the fine part and can hide it.
-  const smooth = boxBlur(mean, mw, mh, 1);
+  const smooth = blur3(mean, mw, mh);
   for (let i = 0; i < fine.length; i++) fine[i] = fine[i]! + Math.abs(mean[i]! - smooth[i]!);
-  // A line answers within two cells of itself; the lowest value within four cells is then that of
-  // the flat ground beside it. Texture has no flat ground that near, and keeps its value.
-  const hidden = boxBlur(minFilter(boxBlur(fine, mw, mh, 1), mw, mh, 4), mw, mh, 2);
-  const coarse = new Float32Array(hidden.length);
-  for (let i = 0; i < hidden.length; i++) {
-    const detail = Math.max(0, hidden[i]! - DETAIL_FREE);
-    coarse[i] = Math.min(COARSE_CEIL, COARSE_FLOOR + COARSE_SLOPE * detail);
-    hidden[i] = Math.min(FINE_CEIL, FINE_SLOPE * detail);
+  // Texture is judged on a grid twice as coarse again. A line answers within two cells of
+  // itself; the lowest value within four cells is then that of the flat ground beside it.
+  // Texture has no flat ground that near, and keeps its value.
+  const pw = Math.ceil(mw / 2);
+  const ph = Math.ceil(mh / 2);
+  const pooled = new Float32Array(pw * ph);
+  for (let py = 0; py < ph; py++) {
+    const rowA = 2 * py * mw;
+    const rowB = Math.min(mh - 1, 2 * py + 1) * mw;
+    for (let px = 0; px < pw; px++) {
+      const xa = 2 * px;
+      const xb = Math.min(mw - 1, xa + 1);
+      pooled[py * pw + px] = (fine[rowA + xa]! + fine[rowA + xb]! + fine[rowB + xa]! + fine[rowB + xb]!) * 0.25;
+    }
   }
-  return { coarse, fine: hidden, width: mw, height: mh };
+  const hidden = blur3(minFilter(pooled, pw, ph, 2), pw, ph);
+  const coarse = new Float32Array(mw * mh);
+  for (let my = 0; my < mh; my++) {
+    const from = (my >> 1) * pw;
+    for (let mx = 0, i = my * mw; mx < mw; mx++, i++) {
+      const detail = hidden[from + (mx >> 1)]! - DETAIL_FREE;
+      const texture = detail > 0 ? detail : 0;
+      // A change far smaller than the step it sits on does not show, and it is what a flat drawing
+      // keeps of the mark after lossy compression and reduction.
+      const stroke = fine[i]! - EDGE_FREE;
+      const onEdge = stroke > 0 ? Math.min(EDGE_CEIL, EDGE_SHARE * stroke) : 0;
+      coarse[i] = strength * Math.max(Math.min(COARSE_CEIL, COARSE_FLOOR + COARSE_SLOPE * texture), EDGE_COARSE * onEdge);
+      fine[i] = strength * Math.min(FINE_CEIL, Math.max(FINE_SLOPE * texture, onEdge));
+    }
+  }
+  return { coarse, fine, width: mw, height: mh };
 }
 
 /**
@@ -346,30 +436,25 @@ function amplitudeMap(image: RgbaImage, factor: number): { coarse: Float32Array;
 export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOptions = {}): { psnr: number } {
   const { data, width, height } = image;
   const short = Math.min(width, height);
-  const strength = options.strength ?? 1;
   const factor = Math.max(1, Math.round(short / 512));
-  const amplitude = amplitudeMap(image, factor);
+  const amplitude = amplitudeMap(image, factor, options.strength ?? 1);
+  const coarseAmp = amplitude.coarse;
+  const fineAmp = amplitude.fine;
 
   // Tile phase per column / row: the period is short / TILES_PER_SHORT_SIDE pixels.
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
   const x0 = new Int32Array(width);
   const xw = new Float32Array(width);
-  // Where each column reads the amplitude map.
-  const ax = new Int32Array(width);
-  const aw = new Float32Array(width);
+  // The amplitude cell of each column.
+  const cellOf = new Int32Array(width);
   for (let x = 0; x < width; x++) {
     const pos = (x * cellsPerPixel) % TILE;
     x0[x] = Math.floor(pos);
     xw[x] = pos - x0[x]!;
-    const at = Math.min(amplitude.width - 1, Math.max(0, (x + 0.5) / factor - 0.5));
-    ax[x] = Math.min(amplitude.width - 2, Math.floor(at));
-    aw[x] = amplitude.width > 1 ? at - ax[x]! : 0;
-    if (amplitude.width === 1) ax[x] = 0;
+    cellOf[x] = Math.floor(x / factor);
   }
   const coarseRow = new Float32Array(TILE + 1);
   const fineRow = new Float32Array(TILE + 1);
-  const coarseAmp = new Float32Array(amplitude.width + 1);
-  const fineAmp = new Float32Array(amplitude.width + 1);
   let squared = 0;
   let touched = 0;
   // The dither: one draw per pixel, the same for every run on the same picture.
@@ -386,17 +471,7 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
     }
     coarseRow[TILE] = coarseRow[0]!;
     fineRow[TILE] = fineRow[0]!;
-    const at = Math.min(amplitude.height - 1, Math.max(0, (py + 0.5) / factor - 0.5));
-    const ay = Math.min(Math.max(0, amplitude.height - 2), Math.floor(at));
-    const wa = amplitude.height > 1 ? at - ay : 0;
-    const mapA = ay * amplitude.width;
-    const mapB = Math.min(amplitude.height - 1, ay + 1) * amplitude.width;
-    for (let c = 0; c < amplitude.width; c++) {
-      coarseAmp[c] = strength * (amplitude.coarse[mapA + c]! * (1 - wa) + amplitude.coarse[mapB + c]! * wa);
-      fineAmp[c] = strength * (amplitude.fine[mapA + c]! * (1 - wa) + amplitude.fine[mapB + c]! * wa);
-    }
-    coarseAmp[amplitude.width] = coarseAmp[amplitude.width - 1]!;
-    fineAmp[amplitude.width] = fineAmp[amplitude.width - 1]!;
+    const cells = Math.floor(py / factor) * amplitude.width;
     let p = 4 * py * width;
     for (let px = 0; px < width; px++, p += 4) {
       seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
@@ -404,11 +479,10 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
       touched++;
       const cx = x0[px]!;
       const wx = xw[px]!;
-      const ac = ax[px]!;
-      const wa2 = aw[px]!;
+      const at = cells + cellOf[px]!;
       const change =
-        (coarseAmp[ac]! * (1 - wa2) + coarseAmp[ac + 1]! * wa2) * (coarseRow[cx]! * (1 - wx) + coarseRow[cx + 1]! * wx) +
-        (fineAmp[ac]! * (1 - wa2) + fineAmp[ac + 1]! * wa2) * (fineRow[cx]! * (1 - wx) + fineRow[cx + 1]! * wx);
+        coarseAmp[at]! * (coarseRow[cx]! + (coarseRow[cx + 1]! - coarseRow[cx]!) * wx) +
+        fineAmp[at]! * (fineRow[cx]! + (fineRow[cx + 1]! - fineRow[cx]!) * wx);
       // Dithered rounding: the mean change is the wanted one even where that is a fraction of a level.
       const delta = Math.floor(change + (seed >>> 8) / 16777216);
       if (delta === 0) continue;
@@ -482,14 +556,15 @@ export interface PixelMarkResult {
  * test looks at 9 shifts of a handful of hypotheses; the search looks at every
  * shift of the grids the synchronisation peaks propose, so its cut is higher.
  *
- * Measured (docs/MEASURED.md) on 1,083 scores of unmarked pictures (as they are
- * and inside a page): no detection, highest score 6.78, 99 % under 6.0. An
- * exponential fit to the top tenth of those scores puts the chance of an
- * unmarked picture passing 8 at about 1 in ten million per key (an
- * extrapolation, not a count; the two highest scores sit above the fit).
+ * Measured (docs/MEASURED.md) on unmarked pictures, as they are and inside a
+ * page. Search: 2,174 scores, no detection, highest 6.33, 99 % under 5.91; an
+ * exponential fit to the top tenth puts the chance of passing 7.5 at about 2 in
+ * a million per picture and key. Aligned test alone: 1,610 scores, highest 4.68;
+ * the same fit gives about 5 in ten million for 6.5. Both are extrapolations,
+ * not counts.
  */
 export const ALIGNED_CUT = 6.5;
-export const SEARCH_CUT = 8;
+export const SEARCH_CUT = 7.5;
 
 /** Shorter sides (pixels) pictures are generated in; used when a copy is an unscaled piece of one. */
 const USUAL_SHORT_SIDES = [512, 720, 768, 832, 864, 896, 1024, 1080, 1152, 1280, 1344, 1536, 2048];
@@ -567,6 +642,9 @@ interface BandPlan {
   ends: number[];
   /** The bin ranges a fold is scored on: each nested band from the first bin, and the fine part alone. */
   ranges: Array<[number, number]>;
+  /** cos and sin of each bin's phase for a shift of a quarter and of half a bin along x and along y (see scoreAllShifts). */
+  quarter: { cx: Float32Array; sx: Float32Array; cy: Float32Array; sy: Float32Array };
+  half: { cx: Float32Array; sx: Float32Array; cy: Float32Array; sy: Float32Array };
   /** conj(key spectrum) at those bins. */
   keyRe: Float64Array;
   keyIm: Float64Array;
@@ -595,7 +673,15 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
   bins.sort((p, q) => p.r - q.r);
   const edges = NESTED_BANDS.filter((edge, at) => edge < n / 2 || at === 0 || NESTED_BANDS[at - 1]! < n / 2 - 1);
   const fineFrom = bins.findIndex((b) => b.r > BAND_SPLIT + 2);
+  const steps = (shift: number) => ({
+    cx: Float32Array.from(bins, (b) => Math.cos((2 * Math.PI * b.fu * shift) / n)),
+    sx: Float32Array.from(bins, (b) => Math.sin((2 * Math.PI * b.fu * shift) / n)),
+    cy: Float32Array.from(bins, (b) => Math.cos((2 * Math.PI * b.fv * shift) / n)),
+    sy: Float32Array.from(bins, (b) => Math.sin((2 * Math.PI * b.fv * shift) / n)),
+  });
   const plan: BandPlan = {
+    quarter: steps(0.25),
+    half: steps(0.5),
     ranges: [],
     index: Int32Array.from(bins, (b) => b.i),
     fu: Int16Array.from(bins, (b) => b.fu),
@@ -614,7 +700,10 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
     plan.keyRe[k] = re * Math.cos(angle) - im * Math.sin(angle);
     plan.keyIm[k] = re * Math.sin(angle) + im * Math.cos(angle);
   });
+  // The narrow nested bands are for reduced copies, which fold on a smaller grid; on the full
+  // grid the coarse part, everything, and the fine part alone are read.
   plan.ranges = plan.ends.map((end) => [0, end] as [number, number]);
+  if (n === 128 && plan.ends.length > 2) plan.ranges = plan.ranges.slice(-2);
   // In a textured picture the coarse rings hold almost no mark; read with them, the fine part drowns.
   if (fineFrom > 0 && bins.length - fineFrom > 200) plan.ranges.push([fineFrom, bins.length]);
   plans.set(n, plan);
@@ -691,6 +780,8 @@ interface FoldScratch {
   im2: Float64Array;
   sums: Float64Array;
   energies: Float64Array;
+  polishRe: Float64Array;
+  polishIm: Float64Array;
   colBin: Int32Array;
 }
 
@@ -707,6 +798,8 @@ function foldScratch(width: number): FoldScratch {
     im2: new Float64Array(cells),
     sums: new Float64Array(cells + 1),
     energies: new Float64Array(cells + 1),
+    polishRe: new Float64Array(cells),
+    polishIm: new Float64Array(cells),
     colBin: new Int32Array(width),
   };
 }
@@ -792,22 +885,43 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
     if (score > bestScore) { bestScore = score; bestShift = [at % n, Math.floor(at / n)]; bestRange = [from, end]; }
   }
   // The surface is known at whole bins; the true offset falls between them, and half a bin is a
-  // sixth of a wave at the fine end of the band. Around the peak the correlation is summed
-  // directly at quarter-bin steps.
+  // sixth of a wave at the fine end of the band. Around a peak that could still reach the cut,
+  // the correlation is summed directly at quarter-bin steps.
+  if (bestScore < POLISH_FROM) return { score: bestScore, shift: bestShift };
   const [from, end] = bestRange;
-  let energy = 0;
-  for (let k = from; k < end; k++) energy += re[k]! * re[k]! + im[k]! * im[k]!;
-  const norm = 1 / Math.sqrt(energy + 1e-30);
   const [sx, sy] = bestShift;
-  for (let dy = -0.5; dy <= 0.5; dy += 0.25) {
-    for (let dx = -0.5; dx <= 0.5; dx += 0.25) {
-      if (dx === 0 && dy === 0) continue;
+  // The spectrum turned to the peak's own shift, once.
+  const pr = scratch.polishRe;
+  const pi = scratch.polishIm;
+  let energy = 0;
+  for (let k = from; k < end; k++) {
+    const angle = (2 * Math.PI * (plan.fu[k]! * sx + plan.fv[k]! * sy)) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    pr[k] = re[k]! * c - im[k]! * s;
+    pi[k] = re[k]! * s + im[k]! * c;
+    energy += re[k]! * re[k]! + im[k]! * im[k]!;
+  }
+  const norm = 1 / Math.sqrt(energy + 1e-30);
+  const tables = [plan.half, plan.quarter];
+  for (let iy = -2; iy <= 2; iy++) {
+    for (let ix = -2; ix <= 2; ix++) {
+      if (ix === 0 && iy === 0) continue;
+      // cos and sin of the x and the y part of the extra shift; a negative shift flips the sine.
+      const tx = ix === 0 ? null : tables[Math.abs(ix) - 1 === 1 ? 0 : 1]!;
+      const ty = iy === 0 ? null : tables[Math.abs(iy) - 1 === 1 ? 0 : 1]!;
+      const signX = ix < 0 ? -1 : 1;
+      const signY = iy < 0 ? -1 : 1;
       let sum = 0;
       for (let k = from; k < end; k++) {
-        const angle = (2 * Math.PI * (plan.fu[k]! * (sx + dx) + plan.fv[k]! * (sy + dy))) / n;
-        sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
+        const cx = tx ? tx.cx[k]! : 1;
+        const sxk = tx ? signX * tx.sx[k]! : 0;
+        const cy = ty ? ty.cy[k]! : 1;
+        const syk = ty ? signY * ty.sy[k]! : 0;
+        // real part of (pr + i·pi) · e^{i(ax + ay)}
+        sum += pr[k]! * (cx * cy - sxk * syk) - pi[k]! * (sxk * cy + cx * syk);
       }
-      if (sum * norm > bestScore) { bestScore = sum * norm; bestShift = [sx + dx, sy + dy]; }
+      if (sum * norm > bestScore) { bestScore = sum * norm; bestShift = [sx + ix * 0.25, sy + iy * 0.25]; }
     }
   }
   return { score: bestScore, shift: bestShift };
@@ -816,7 +930,7 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
 export interface DetectOptions {
   /** Skip the scale search (the aligned test only). */
   alignedOnly?: boolean;
-  /** Skip the last, slowest pass (the period scan for weak crops). */
+  /** No longer has an effect (the slow last pass it skipped is gone); kept so that callers need not change. */
   fast?: boolean;
 }
 
@@ -862,6 +976,17 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
     if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
   }
   if (cut.score >= SEARCH_CUT) {
+    // A copy reduced to nearly one of those sizes passes here too, with its period a little
+    // off: look around for where the mark reads best.
+    const plan = bandPlan(key, 128);
+    const near = cut.period / w.factor;
+    for (let k = -8; k <= 8; k++) {
+      if (k === 0) continue;
+      const period = near * (1 + 0.002 * k);
+      crossSpectrum(w, plan, [1 / period, 0], [0, 1 / period], 128, scratch);
+      const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
+      if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
+    }
     return { detected: true, score: cut.score, mode: "search", period: [cut.period, cut.period], rotation: 0, mirrored: false, keyId: key.id };
   }
 
@@ -883,39 +1008,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
       keyId: key.id,
     };
   }
-  if (options.fast) return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0) };
-
-  // 3. Too weak for the peaks (a small or heavily recompressed crop that was not
-  // turned): scan the period on the lowest rings, which gather the whole mark.
-  const plan32 = bandPlan(key, 32);
-  const candidates: Array<{ score: number; period: number }> = [];
-  const maxPeriod = Math.max(coarse.width, coarse.height) * 1.5;
-  for (let period = 16; period <= maxPeriod; period *= 1.012) {
-    crossSpectrum(coarse, plan32, [1 / period, 0], [0, 1 / period], 32, scratch);
-    candidates.push({ score: scoreAllShifts(plan32, scratch, 32, 2, false).score, period });
-  }
-  candidates.sort((p, q) => q.score - p.score);
-  const seeds: number[] = [];
-  for (const candidate of candidates) {
-    if (seeds.length >= 4) break;
-    if (seeds.some((seed) => Math.abs(seed / candidate.period - 1) < 0.03)) continue;
-    seeds.push(candidate.period);
-  }
-  let scanned = { score: -Infinity, period: 0 };
-  for (const seed of seeds) {
-    for (let k = -8; k <= 8; k++) {
-      const period = seed * (1 + k * 0.0015);
-      const n = gridFor(period);
-      const plan = bandPlan(key, n);
-      crossSpectrum(coarse, plan, [1 / period, 0], [0, 1 / period], n, scratch);
-      const peak = scoreAllShifts(plan, scratch, n, plan.ends.length, false);
-      if (peak.score > scanned.score) scanned = { score: peak.score, period: period * coarse.factor };
-    }
-  }
-  if (scanned.score >= SEARCH_CUT) {
-    return { detected: true, score: scanned.score, mode: "search", period: [scanned.period, scanned.period], rotation: 0, mirrored: false, keyId: key.id };
-  }
-  return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0, scanned.score) };
+  return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0) };
 }
 
 // ─── Geometry from the synchronisation peaks ──────────────────────────────────
@@ -931,6 +1024,9 @@ interface PeakSearchResult {
 
 interface Spectrum {
   n: number;
+  /** Mean and spread of a capped value of `peaks` where there is no mark (taken over the whole spectrum). */
+  peakMean: number;
+  peakSpread: number;
   /** Power of each bin over the mean power at its radius. */
   power: Float32Array;
   /** The same, each bin replaced by the highest of its 3×3 neighbours. */
@@ -946,8 +1042,19 @@ function peakSpectrum(w: Whitened): Spectrum {
   const offY = Math.max(0, Math.floor((w.height - n) / 2));
   const cw = Math.min(n, w.width);
   const ch = Math.min(n, w.height);
+  // Tapered edges (the outer 15 % of each side): without them the frame of the picture and every
+  // long line in a page smear across the spectrum and bury faint peaks; a full window would cost
+  // the peaks a third of their height.
+  const wx = new Float32Array(cw);
+  const wy = new Float32Array(ch);
+  const taper = (at: number, length: number) => {
+    const edge = Math.min(at + 0.5, length - at - 0.5) / (0.15 * length);
+    return edge >= 1 ? 1 : 0.5 - 0.5 * Math.cos(Math.PI * edge);
+  };
+  for (let x = 0; x < cw; x++) wx[x] = taper(x, cw);
+  for (let y = 0; y < ch; y++) wy[y] = taper(y, ch);
   for (let y = 0; y < ch; y++) {
-    for (let x = 0; x < cw; x++) grid[2 * (y * n + x)] = w.values[(y + offY) * w.width + x + offX]!;
+    for (let x = 0; x < cw; x++) grid[2 * (y * n + x)] = w.values[(y + offY) * w.width + x + offX]! * wx[x]! * wy[y]!;
   }
   fft2d(grid, n);
   const power = new Float32Array(n * n);
@@ -1023,8 +1130,25 @@ function peakSpectrum(w: Whitened): Spectrum {
       );
     }
   }
-  return { n, power, peaks };
+  // What a point of the spectrum reads by chance: every 37th bin outside the lowest frequencies.
+  let count = 0, sum = 0, sumSq = 0;
+  for (let i = 0; i < n * n; i += 37) {
+    const u = i & (n - 1);
+    const v = i >> 10;
+    const fu = u < half ? u : u - n;
+    const fv = v < half ? v : v - n;
+    if (fu * fu + fv * fv < 64) continue;
+    const value = peaks[i]! > PEAK_CAP ? PEAK_CAP : peaks[i]!;
+    sum += value;
+    sumSq += value * value;
+    count++;
+  }
+  const peakMean = sum / count;
+  return { n, power, peaks, peakMean, peakSpread: Math.sqrt(Math.max(1e-6, sumSq / count - peakMean * peakMean)) };
 }
+
+/** How many turned grids the search hands on to be checked by folding. */
+const SQUARE_GRIDS_KEPT = 12;
 
 /** A peak far above its ring counts no more than this: one line of the picture must not outvote the constellation. */
 const PEAK_CAP = 24;
@@ -1050,21 +1174,43 @@ function keepBest(list: GridCandidate[], candidate: GridCandidate, limit: number
   if (list.length > limit) list.length = limit;
 }
 
-/** Sum of the capped peak heights where the constellation falls for the tile axes (fu, fv). */
+/**
+ * How far a constellation stands out, from the sums of capped peak heights of its two halves
+ * (`inside` points of each fell inside the spectrum): each half alone and both together are
+ * put on one scale (standard deviations above what chance gives for that many points), and
+ * the best counts. A reduced copy has lost the fine half, a picture of texture all over shows
+ * little of the coarse half; neither should drag the other down. Returned as an equivalent sum
+ * of eight peaks, so that the numbers stay comparable.
+ */
+function standOut(spectrum: Spectrum, coarseSum: number, coarseInside: number, fineSum: number, fineInside: number): number {
+  const { peakMean } = spectrum;
+  let best = -Infinity;
+  if (coarseInside >= SYNC_PEAKS - 2) best = (coarseSum - coarseInside * peakMean) / Math.sqrt(coarseInside);
+  if (fineInside >= SYNC_PEAKS - 2) {
+    best = Math.max(best, (fineSum - fineInside * peakMean) / Math.sqrt(fineInside));
+    if (coarseInside >= SYNC_PEAKS - 2) best = Math.max(best, (coarseSum + fineSum - (coarseInside + fineInside) * peakMean) / Math.sqrt(coarseInside + fineInside));
+  }
+  if (best === -Infinity) return 0;
+  return Math.max(0.001, SYNC_PEAKS * peakMean + best * Math.sqrt(SYNC_PEAKS));
+}
+
+/** How far the constellation stands out for the tile axes (fu, fv); see {@link standOut}. */
 function constellationScore(spectrum: Spectrum, sync: Array<[number, number]>, fu: Vec, fv: Vec): number {
   const { n, peaks } = spectrum;
   const half = n / 2;
-  let score = 0;
-  let inside = 0;
-  for (const [u, v] of sync) {
+  const sums = [0, 0];
+  const inside = [0, 0];
+  for (let i = 0; i < sync.length; i++) {
+    const [u, v] = sync[i]!;
     const kx = Math.round(n * (u * fu[0] + v * fv[0]));
     const ky = Math.round(n * (u * fu[1] + v * fv[1]));
     if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < 64) continue;
     const value = peaks[((ky + n) % n) * n + ((kx + n) % n)]!;
-    score += value > PEAK_CAP ? PEAK_CAP : value;
-    inside++;
+    const part = i < SYNC_PEAKS ? 0 : 1;
+    sums[part]! += value > PEAK_CAP ? PEAK_CAP : value;
+    inside[part]!++;
   }
-  return inside >= SYNC_PEAKS - 2 ? score * (SYNC_PEAKS / inside) : 0;
+  return standOut(spectrum, sums[0]!, inside[0]!, sums[1]!, inside[1]!);
 }
 
 /**
@@ -1090,22 +1236,42 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
       }
       for (let period = minPeriod; period <= maxPeriod; period *= 1.01) {
         const inverse = 1 / period;
-        let score = 0;
-        let inside = 0;
+        let coarseSum = 0, fineSum = 0, coarseInside = 0, fineInside = 0;
         for (let i = 0; i < count; i++) {
           const kx = Math.round(cos[i]! * inverse);
           const ky = Math.round(sin[i]! * inverse);
           if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < 64) continue;
           const value = peaks[((ky + n) & (n - 1)) * n + ((kx + n) & (n - 1))]!;
-          score += value > PEAK_CAP ? PEAK_CAP : value;
-          inside++;
+          const capped = value > PEAK_CAP ? PEAK_CAP : value;
+          if (i < SYNC_PEAKS) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
         }
-        if (inside < count - 2) continue;
-        score *= count / inside;
-        if (best.length >= 8 && score <= best[best.length - 1]!.score) continue;
+        const score = standOut(spectrum, coarseSum, coarseInside, fineSum, fineInside);
+        if (score <= 0) continue;
+        if (best.length >= SQUARE_GRIDS_KEPT && score <= best[best.length - 1]!.score) continue;
         const c = Math.cos(angle) * inverse;
         const s = Math.sin(angle) * inverse;
-        keepBest(best, { score, fu: [c, s], fv: [-s * mirror, c * mirror] }, 8);
+        keepBest(best, { score, fu: [c, s], fv: [-s * mirror, c * mirror] }, SQUARE_GRIDS_KEPT);
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Upright grids only (also turned by a quarter and mirrored): what a screen capture, a
+ * reduced copy and a crop hold. One unknown, the period, instead of period and angle, so far
+ * fewer chance fits and a fainter constellation still stands out.
+ */
+function searchUprightGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, maxPeriod: number): GridCandidate[] {
+  const best: GridCandidate[] = [];
+  for (const [ux, uy] of [[1, 0], [0, 1]] as const) {
+    for (const mirror of [1, -1]) {
+      for (let period = minPeriod; period <= maxPeriod; period *= 1.003) {
+        const f = 1 / period;
+        const fu: Vec = [ux * f, uy * f];
+        const fv: Vec = [-uy * f * mirror, ux * f * mirror];
+        const score = constellationScore(spectrum, key.sync, fu, fv);
+        if (score > 0) keepBest(best, { score, fu, fv }, 4);
       }
     }
   }
@@ -1140,7 +1306,7 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
     }
   }
   found.sort((p, q) => q.value - p.value);
-  const strong = found.slice(0, 64);
+  const strong = found.slice(0, 48);
   const best: GridCandidate[] = [];
   const minF = 1 / maxPeriod;
   const maxF = 1 / minPeriod;
@@ -1152,7 +1318,9 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
         const bx = strong[b]!.x * sign, by = strong[b]!.y * sign;
         for (let i = 0; i < key.sync.length; i++) {
           const [u1, v1] = key.sync[i]!;
-          for (let j = 0; j < key.sync.length; j++) {
+          // Both points from the same half: the coarse peaks, or the fine ones.
+          const half0 = i < SYNC_PEAKS ? 0 : SYNC_PEAKS;
+          for (let j = half0; j < half0 + SYNC_PEAKS; j++) {
             if (i === j) continue;
             const [u2, v2] = key.sync[j]!;
             const det = u1 * v2 - u2 * v1;
@@ -1245,7 +1413,9 @@ function verifyGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, grid: Grid
 }
 
 /** A grid is worth refining from this score: above what most unmarked pictures reach on any grid. */
-const REFINE_FROM = 4.5;
+const REFINE_FROM = 5.6;
+/** A peak is worth polishing between the bins from this score (polishing adds at most about a half to it). */
+const POLISH_FROM = 4.6;
 
 function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: GridCandidate, first: PeakSearchResult): PeakSearchResult {
   let best = first;
@@ -1271,7 +1441,7 @@ function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: Gri
 }
 
 function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w): PeakSearchResult | null {
-  if (key.sync.length < SYNC_PEAKS - 1) return null;
+  if (key.sync.length < 2 * SYNC_PEAKS - 2) return null;
   const spectrum = peakSpectrum(w);
   const maxPeriod = Math.max(w.width, w.height) * 1.5;
   const minPeriod = 24;
@@ -1288,7 +1458,7 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
         // adds up when the grid is right to a fraction of a percent. A grid that already shows the
         // mark faintly is nudged in scale and angle to where it shows best.
         if (result.score >= REFINE_FROM) result = refineGrid(sharp, key, scratch, onSharp, result);
-        result.period = [result.period[0] / ratio, result.period[1] / ratio];
+        result.period = [result.period[0] * ratio, result.period[1] * ratio];
         result.sync = constellationScore(spectrum, key.sync, grid.fu, grid.fv);
         if (!best || result.score > best.score) best = result;
       }
@@ -1296,7 +1466,8 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
     }
     return false;
   };
-  if (consider(searchSquareGrids(spectrum, key, minPeriod, maxPeriod).slice(0, 5))) return best;
+  if (consider(searchUprightGrids(spectrum, key, minPeriod, maxPeriod))) return best;
+  if (consider(searchSquareGrids(spectrum, key, minPeriod, maxPeriod))) return best;
   consider(searchAnyGrids(spectrum, key, minPeriod, maxPeriod).slice(0, 4));
   return best;
 }

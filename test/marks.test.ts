@@ -66,6 +66,93 @@ test("a marked picture is found, also mirrored; an unmarked one and another key 
   assert(found.detected && found.mirrored);
 });
 
+/** Flat fields of colour with hard edges and a few lines, as in a diagram. */
+function drawing(width: number, height: number): RgbaImage {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = 4 * (y * width + x);
+      const inDisc = (x - width * 0.3) ** 2 + (y - height * 0.4) ** 2 < (height * 0.25) ** 2;
+      const inBox = x > width * 0.55 && x < width * 0.9 && y > height * 0.2 && y < height * 0.7;
+      const onLine = Math.abs(y - height * 0.85) < 2 || Math.abs(x - width * 0.5) < 1;
+      const colour = onLine ? [20, 20, 30] : inDisc ? [230, 90, 60] : inBox ? [40, 110, 200] : [250, 248, 240];
+      data[p] = colour[0]!;
+      data[p + 1] = colour[1]!;
+      data[p + 2] = colour[2]!;
+      data[p + 3] = 255;
+    }
+  }
+  return { data, width, height };
+}
+
+/** The picture reduced by `scale` (each pixel from its four nearest) and set into a larger page with a few lines of its own. */
+function inPage(image: RgbaImage, scale: number, pageWidth: number, pageHeight: number, left: number, top: number): RgbaImage {
+  const data = new Uint8ClampedArray(pageWidth * pageHeight * 4).fill(243);
+  for (let y = 0; y < pageHeight; y++) {
+    for (let x = 0; x < pageWidth; x++) {
+      const p = 4 * (y * pageWidth + x);
+      data[p + 3] = 255;
+      if (y < 40 || (x < 150 && y % 36 < 3)) data[p] = data[p + 1] = data[p + 2] = y < 40 ? 255 : 60;
+    }
+  }
+  const width = Math.floor(image.width * scale);
+  const height = Math.floor(image.height * scale);
+  for (let y = 0; y < height; y++) {
+    const sy = Math.min(image.height - 2, y / scale);
+    const y0 = Math.floor(sy);
+    const wy = sy - y0;
+    for (let x = 0; x < width; x++) {
+      const sx = Math.min(image.width - 2, x / scale);
+      const x0 = Math.floor(sx);
+      const wx = sx - x0;
+      const a = 4 * (y0 * image.width + x0);
+      const b = a + 4 * image.width;
+      const to = 4 * ((y + top) * pageWidth + x + left);
+      for (let c = 0; c < 3; c++) {
+        data[to + c] = Math.round((image.data[a + c]! * (1 - wx) + image.data[a + 4 + c]! * wx) * (1 - wy) + (image.data[b + c]! * (1 - wx) + image.data[b + 4 + c]! * wx) * wy);
+      }
+    }
+  }
+  return { data, width: pageWidth, height: pageHeight };
+}
+
+test("a marked picture is found inside a screen capture: reduced, off the corner, in a page", async () => {
+  const key = await derivePixelKey("test-key-0123456789abcdef");
+  for (const scale of [0.83, 0.66]) {
+    const image = picture(1024, 768, 7);
+    assert.equal(detectPixelMark(inPage(image, scale, 1280, 800, 210, 96), key).detected, false, "the page with the unmarked picture");
+    embedPixelMark(image, key);
+    const found = detectPixelMark(inPage(image, scale, 1280, 800, 210, 96), key);
+    assert(found.detected, `at ${scale} (score ${found.score.toFixed(1)})`);
+    assert(Math.abs(found.period![0] / (192 * scale) - 1) < 0.005, `the period follows the reduction (${found.period![0].toFixed(1)} px)`);
+  }
+});
+
+test("a flat drawing keeps its flat colour: single levels of grain, strokes barely touched; it is still found", async () => {
+  const key = await derivePixelKey("test-key-0123456789abcdef");
+  const clean = drawing(1024, 768);
+  const image: RgbaImage = { data: clean.data.slice(), width: clean.width, height: clean.height };
+  const { psnr } = embedPixelMark(image, key);
+  assert(psnr > 46, `the change is small (${psnr.toFixed(1)} dB)`);
+  // Far from any edge no pixel moves by more than two levels, and the mean does not move.
+  let worst = 0;
+  let sum = 0;
+  let count = 0;
+  for (let y = 300; y < 340; y++) {
+    for (let x = 700; x < 880; x++) {
+      const p = 4 * (y * image.width + x);
+      const change = image.data[p + 1]! - clean.data[p + 1]!;
+      worst = Math.max(worst, Math.abs(change));
+      sum += change;
+      count++;
+    }
+  }
+  assert(worst <= 2, `flat colour moves by single levels (worst ${worst})`);
+  assert(Math.abs(sum / count) < 0.2, "and keeps its mean");
+  assert(detectPixelMark(image, key).detected);
+  assert(detectPixelMark(inPage(image, 0.83, 1280, 800, 210, 96), key).detected, "also inside a screen capture");
+});
+
 test("frames with the overlay are found as one video; plain frames are not", async () => {
   const key = await derivePixelKey("test-key-0123456789abcdef");
   const width = 480;
