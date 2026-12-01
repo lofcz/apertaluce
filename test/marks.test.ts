@@ -155,36 +155,25 @@ test("a flat drawing keeps its flat colour: single levels of grain, strokes bare
   assert(detectPixelMark(inPage(image, 0.83, 1280, 800, 210, 96), key).detected, "also inside a screen capture");
 });
 
-/** The picture reduced to a `k`-th, every pixel the mean of a k×k block: a thumbnail. */
-function reduced(image: RgbaImage, k: number): RgbaImage {
-  const width = Math.floor(image.width / k);
-  const height = Math.floor(image.height / k);
-  const data = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      for (let c = 0; c < 4; c++) {
-        let sum = 0;
-        for (let dy = 0; dy < k; dy++) for (let dx = 0; dx < k; dx++) sum += image.data[4 * ((y * k + dy) * image.width + x * k + dx) + c]!;
-        data[4 * (y * width + x) + c] = Math.round(sum / (k * k));
-      }
-    }
-  }
-  return { data, width, height };
-}
-
-test("a thumbnail a third the size is found; the part for thumbnails can be left out", async () => {
+test("nothing follows a stroke: lines and edges get the grain flat colour gets, and no more", async () => {
   const key = await derivePixelKey("test-key-0123456789abcdef");
-  const marked = drawing(1024, 768);
-  assert.equal(detectPixelMark(reduced(marked, 3), key).detected, false, "the unmarked thumbnail");
-  embedPixelMark(marked, key);
-  const found = detectPixelMark(reduced(marked, 3), key);
-  assert(found.detected, `the thumbnail (score ${found.score.toFixed(1)})`);
-  // Without the part for thumbnails the picture itself is still found, and it is changed less.
-  const plain = drawing(1024, 768);
-  const quiet = embedPixelMark(plain, key, { thumbnail: 0 });
-  const full = embedPixelMark(drawing(1024, 768), key);
-  assert(detectPixelMark(plain, key).detected);
-  assert(quiet.psnr > full.psnr + 1, `${quiet.psnr.toFixed(1)} dB without it, ${full.psnr.toFixed(1)} dB with it`);
+  const clean = drawing(1024, 768);
+  const image: RgbaImage = { data: clean.data.slice(), width: clean.width, height: clean.height };
+  embedPixelMark(image, key);
+  // No pixel anywhere in a drawing, on a line or off it, moves by more than two levels.
+  let worst = 0;
+  for (let p = 1; p < image.data.length; p += 4) worst = Math.max(worst, Math.abs(image.data[p]! - clean.data[p]!));
+  assert(worst <= 2, `the largest change of a pixel is ${worst} levels`);
+  // And the pixels on strokes are changed no more often than the ground: the mean absolute change within three pixels of the line, against the fill far from it.
+  const change = (x0: number, x1: number, y0: number, y1: number) => {
+    let sum = 0;
+    let count = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++, count++) sum += Math.abs(image.data[4 * (y * image.width + x) + 1]! - clean.data[4 * (y * image.width + x) + 1]!);
+    return sum / count;
+  };
+  const onLine = change(100, 900, Math.round(768 * 0.85) - 3, Math.round(768 * 0.85) + 4);
+  const onGround = change(100, 400, 20, 60);
+  assert(onLine < onGround * 1.25, `on the line ${onLine.toFixed(2)}, on the ground ${onGround.toFixed(2)}`);
 });
 
 test("the compiled kernel and the script write the very same pixels", async () => {

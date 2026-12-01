@@ -62,7 +62,7 @@ A mark says one thing: this was marked with this key. No payload. Reading or for
 
 | Mark    |                                                                                              |
 | ------- | -------------------------------------------------------------------------------------------- |
-| Picture | Keyed tile: faint on flat colour, strong in texture and on strokes; crop, turn, screen capture |
+| Picture | Keyed tile: single-level grain on flat colour, lines and edges, stronger in texture; crop, turn, screen capture |
 | Video   | The same tile on every frame; H.264/HEVC/VP9 re-encodes, reduction, crop, screen recording   |
 | Sound   | Keyed sequence under the sound; MP3/AAC/Opus, resampling, trimming, noise, mixing, echo      |
 | Sound   | Keyed balance of neighbouring bands; another tempo, another speed (partly, see Limits)       |
@@ -74,7 +74,7 @@ A mark says one thing: this was marked with this key. No payload. Reading or for
 | Function                                        |                                                        |
 | ----------------------------------------------- | ------------------------------------------------------ |
 | `derivePixelKey(secret, id?)`                   | Key from a secret of 128 bits or more                  |
-| `embedPixelMark(image, key, options?)`          | Marks RGBA pixels in place; `thumbnail: 0` leaves out the part for thumbnails |
+| `embedPixelMark(image, key, options?)`          | Marks RGBA pixels in place; returns the PSNR           |
 | `detectPixelMark(image, key, options?)`         | `detected`, `score` and the `cut` it was held against, rotation, mirroring |
 | `pixelMarkPlane(width, height, key, tiles?)`    | The mark alone, for pipelines that add it themselves   |
 | `pictureFingerprint(image)`                     | 256-bit perceptual fingerprint, 64 hex digits          |
@@ -112,7 +112,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 
 | Mark             | Hosts             | Held                                                           | Unmarked |
 | ---------------- | ----------------- | -------------------------------------------------------------- | -------- |
-| Picture          | 29 pictures       | JPEG 50, half size, crop, turn, mirror, screen capture to 0.4, thumbnails of 512 px | 0/2,168  |
+| Picture          | 29 pictures       | JPEG 50, half size, crop, turn, mirror, pen strokes, screen capture to 0.5 | 0/2,162  |
 | Video            | 10 clips          | CRF 38, 240p, HEVC, VP9, quarter crop, screen recording        | 0/30     |
 | Sound, sequence  | 4 speech pieces   | MP3 32, Opus 12, telephone band, 1 s excerpt, noise at 10 dB   | 0/12     |
 | Sound, balance   | 3 speech pieces   | 10% faster with pitch kept, 5% faster                          | 0/9      |
@@ -123,7 +123,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 - Sound 1% faster, 25% faster, or shifted in pitch alone is not recognised.
 - The sound bench covers speech. Music has not been measured.
 - Under about a second of sound there is too little mark to read.
-- The picture mark is faint on purpose: flat colour gets single levels of grain. What a thumbnail keeps is written only onto strokes and busy ground, so a 512 px thumbnail is found almost always, a 400 px one in 21 and 25 of 29 pictures (two keys), a 256 px one in 10 and 15; flat documents fare worst. Whole pictures made small are what the fingerprint is for.
+- The picture mark does not touch lines and edges: they get the single-level grain flat colour gets. So a flat drawing saved as WebP, or reduced to under a half and compressed, is not recognised by it, and no thumbnail of 400 px or less is. Whole pictures made small are what the fingerprint is for.
 - Whoever holds the key can mark anything. The mark proves the key was used, not who used it.
 
 ## Develop

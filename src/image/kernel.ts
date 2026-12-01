@@ -13,9 +13,8 @@ export interface PixelKernel {
   reset(): void;
   /** Offset of `bytes` fresh bytes in `memory`, or 0 when it cannot grow. Earlier views of `memory.buffer` may be detached. */
   alloc(bytes: number): number;
-  amplitude(data: number, width: number, height: number, factor: number, strength: number, lowStrength: number, params: number, lowHides: number, out: number): void;
-  apply(data: number, width: number, height: number, factor: number, maps: number, tiles: number, x0: number, xw: number, span: number, y0: number, wy: number, rows: number, pix: number, edgeShift: number, edgeCeil: number, result: number): void;
-  fold(small: number, smallLow: number, width: number, height: number, bin0: number, share: number, rowOf: number, wyOf: number, bins: number, grid: number): number;
+  amplitude(data: number, width: number, height: number, factor: number, strength: number, params: number, out: number): void;
+  apply(data: number, width: number, height: number, factor: number, maps: number, tiles: number, x0: number, xw: number, span: number, y0: number, wy: number, rows: number, pix: number, result: number): void;
 }
 
 let kernel: PixelKernel | null | undefined;

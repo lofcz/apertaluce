@@ -1,6 +1,123 @@
 # Measured
 
+## Picture mark: nothing follows a stroke (apertaluce 0.6, 2026-12-01)
+
+0.3 wrote a share of the mark onto the strokes of lines and edges; 0.4 and 0.5 added the part for
+thumbnails there, at long wavelengths. Both show: an outline changed in runs gets thicker and
+thinner, and the difference to the original traces every border of the picture. All of it is
+gone. A thumbnail of a marked picture is no longer read by the mark (the `thumbnail` option is
+removed); the fingerprint is what recognises a whole picture made small.
+
+What the embedder writes now:
+
+- everywhere, flat colour, lines, edges and text alike: the coarse part at 0.40 grey level and the
+  fine part at 0.27, both by dithering, so single levels of grain and nothing else. On an outline
+  the grain is that of the ground beside it;
+- in texture, in proportion to the texture's own detail: 0.6 grey level of fine mark and 0.2 of
+  coarse mark per grey level of detail (0.3: 0.4 and 0.05);
+- texture is what has no flat ground in it. Where strokes of strong contrast stand with flat cells
+  around them (line art, lettering, the outlines of a cartoon), however dense, it is a drawing,
+  and gets the floors only.
+
+The fine floor is new, and it is why this version reads better than 0.3.1 wherever a copy keeps
+its grain: flat and soft ground has nothing of its own at that grain, so 0.27 grey level there
+gives scores of 20 to 33 where 0.3.1 had 12 to 17.
+
+### What it does to the picture
+
+Eleven pictures at 1024 px, original against marked: PSNR, and the largest change of a single
+pixel in grey levels.
+
+| picture | 0.3.1 | 0.5.0 | 0.6.0 |
+| --- | --- | --- | --- |
+| cartoon | 46.7 dB, 14 | 40.5 dB, 40 | 52.5 dB, 9 |
+| diagram | 50.5 dB, 13 | 46.6 dB, 33 | 52.5 dB, 4 |
+| dovednost-diagramy--fotosynteza | 48.1 dB, 16 | 43.5 dB, 31 | 53.6 dB, 10 |
+| dovednost-simulace--archimedes | 46.7 dB, 16 | 41.9 dB, 35 | 52.7 dB, 13 |
+| hadej-chemicke-prvky-asistent | 44.8 dB, 16 | 39.7 dB, 36 | 47.2 dB, 16 |
+| komunikace-s-rodici-stiznost | 47.4 dB, 16 | 42.1 dB, 34 | 49.2 dB, 16 |
+| photo-square | 41.5 dB, 17 | 38.9 dB, 40 | 42.3 dB, 16 |
+| photo-teacher | 46.1 dB, 15 | 41.9 dB, 33 | 46.8 dB, 16 |
+| slovni-a-vetny-rozbor--rybar-graf | 47.5 dB, 15 | 42.7 dB, 34 | 53.2 dB, 15 |
+| storybook | 41.9 dB, 17 | 38.7 dB, 34 | 44.3 dB, 16 |
+| tvurce-tematickeho-planu | 44.9 dB, 15 | 40.6 dB, 34 | 46.1 dB, 15 |
+
+The 29 pictures of the suite, medians per set (PSNR · mean S-CIELAB difference · its 99th
+percentile on flat ground):
+
+| set | 0.3.1 | 0.5.0 | 0.6.0 |
+| --- | --- | --- | --- |
+| samples | 46.1 dB · 0.41 · 0.52 | 40.6 dB · 0.81 · 0.58 | 46.8 dB · 0.36 · 0.51 |
+| flat | 46.8 dB · 0.25 · 0.47 | 42.1 dB · 0.41 · 0.56 | 53.2 dB · 0.14 · 0.46 |
+| soft | 46.3 dB · 0.55 · 1.02 | 41.1 dB · 1.15 · 1.62 | 47.9 dB · 0.44 · 1.00 |
+
+A test holds the rule: in a flat drawing no pixel, on a line or off it, moves by more than two
+levels, and the pixels of a line are changed no more than the ground.
+
+### What a copy goes through
+
+Same 29 pictures and 29 changes; the last column is 0.6 by set (samples · flat · soft).
+
+| change to the copy | 0.3.1 | 0.5.0 | 0.6.0 | 0.6 by set |
+| --- | --- | --- | --- | --- |
+| unchanged | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 75 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 50 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| webp 60 | 26/29 | 29/29 | 20/29 | 3/5 · 5/12 · 12/12 |
+| half size, jpeg 80 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| quarter cut out | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| thumbnail 512 jpeg 80 | 2/29 | 28/29 | 4/29 | 3/5 · 0/12 · 1/12 |
+| thumbnail 400 jpeg 80 | 1/29 | 21/29 | 1/29 | 1/5 · 0/12 · 0/12 |
+| thumbnail 400 webp 75 | 0/29 | 13/29 | 0/29 | 0/5 · 0/12 · 0/12 |
+| thumbnail 320 jpeg 80 | 0/29 | 16/29 | 0/29 | 0/5 · 0/12 · 0/12 |
+| thumbnail 256 jpeg 80 | 0/29 | 10/29 | 0/29 | 0/5 · 0/12 · 0/12 |
+| thumbnail 256 png | 3/29 | 24/29 | 3/29 | 2/5 · 1/12 · 0/12 |
+| square cut from the middle, 400 px, jpeg 80 | 11/29 | 27/29 | 8/29 | 5/5 · 0/12 · 3/12 |
+| stretched 1.3 wide, jpeg 85 | 29/29 | 29/29 | 28/29 | 5/5 · 12/12 · 11/12 |
+| stretched to 0.75 wide, half size, jpeg 80 | 13/29 | 24/29 | 10/29 | 5/5 · 4/12 · 1/12 |
+| half cut out, then half size, jpeg 80 | 26/29 | 29/29 | 18/29 | 4/5 · 3/12 · 11/12 |
+| in a page 0.83, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, jpeg 80 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, webp 82 | 18/29 | 25/29 | 14/29 | 3/5 · 0/12 · 11/12 |
+| in a page 0.66 as a canvas draws it, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.5, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.41, jpeg 85 | 23/29 | 29/29 | 12/29 | 3/5 · 5/12 · 4/12 |
+| in a page 0.83, partly off screen | 29/29 | 29/29 | 28/29 | 5/5 · 12/12 · 11/12 |
+| in a page 1.25 (zoomed), png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| turned 7°, 0.7, jpeg 75 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| mirrored, turned 33° | 29/29 | 29/29 | 28/29 | 5/5 · 12/12 · 11/12 |
+| ten pen strokes, 70 % crop, mirrored | 14/29 | 13/29 | 26/29 | 4/5 · 12/12 · 10/12 |
+| all | 601/841 | 752/841 | 577/841 | |
+
+Against 0.3.1: the same or better on every copy that is not both reduced and compressed (and far
+better under pen strokes with a crop and a mirror); lower where a flat picture is saved as WebP,
+or reduced to under a half and compressed. A flat picture then holds the mark nowhere: the grain
+on its flat colour is the first thing such a codec removes, and its edges are no longer written
+on. Thumbnails are where 0.3.1 had them.
+
+Unmarked pictures with the 0.6 detector (its reference tile no longer holds the thumbnail rings):
+search, pictures and pages, 2,162 scores, none found, highest 6.38, 99 % under 5.92; the
+copy's own frame, thumbnails of 512 to 256 px, 30 keys, 96,600 scores, highest 5.03, 1 over 5,
+7 over 4.5, none over the cut of 5.8.
+
+### Time
+
+Marking a 1248×832 picture, one core of a desktop machine, milliseconds; the first calls in a
+fresh process, then the level it settles at:
+
+| | first calls | settled |
+| --- | --- | --- |
+| 0.3.1, Bun 1.4 | 51, 40, 24, 23 | 21 to 24 |
+| 0.5.0 kernel, Bun 1.4 | 41, 14, 14, 14 | 14 to 15 |
+| 0.6.0 kernel, Bun 1.4 | 19, 8, 13, 8 | 8 |
+| 0.6.0 kernel, Node 26 | 20, 7, 7, 7 | 8 |
+| 0.6.0 script alone, Bun 1.4 | 91, 53, 39, 35 | 27 to 29 |
+
 ## Picture mark: less change for the same reading, and a compiled kernel (apertaluce 0.5, 2026-12-01)
+
+Withdrawn in 0.6: the part for thumbnails wrote onto edges. Kept for the record of what it measured; the kernel and the cut for the copy's own frame stay.
 
 Three changes, none to the key or the scheme: pictures marked by 0.3.1 and 0.4.0 are read as before.
 
@@ -115,6 +232,8 @@ A process that marks a few pictures and goes away lives in the first column. Of 
 shaping the pattern 0.7, copying in and out 0.8.
 
 ## Picture mark: the part for thumbnails (apertaluce 0.4, 2026-12-01)
+
+Withdrawn in 0.6, see above.
 
 A copy reduced to a third and less keeps only the lowest rings of the tile (wavelengths of 20
 pixels and more in a 1024 px picture), and those are what shows as a film when written onto flat
