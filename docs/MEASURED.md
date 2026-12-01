@@ -121,9 +121,10 @@ pixels and more in a 1024 px picture), and those are what shows as a film when w
 colour. On flat colour anything under half a grey level is also rounded away by the reduction
 itself. 0.4 writes those rings (a third tile, rings 3 to 12) only where the picture carries them:
 
-- on the strokes of edges and lines that stand on flat ground: every pixel there moves by 13 %
-  of the step across it, at most 8 grey levels, which is what moving the edge by 0.13 of a pixel
-  would do (0.03 of a pixel for a hard black-on-white edge);
+- on the strokes of edges and lines that stand on flat ground: the amplitude there is 13 % of the
+  step across the pixel, at most 8 grey levels, and the pixel moves by that times the pattern's
+  value, which reaches 3 to 4 at its peaks. Measured on eleven pictures at 1024 px: the largest
+  change of a single pixel is 31 to 40 grey levels (0.3.1: 13 to 17), always on a stroke;
 - in ground that is busy throughout at that scale (not a lone outline, not an even slope): half
   of what Watson's rule gives for a masked coefficient, c^0.7 · t^0.3 with t = 0.35 grey level,
   at most 3 grey levels.
