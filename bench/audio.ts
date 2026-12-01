@@ -127,8 +127,9 @@ for (let i = 0; i < files.length && hosts.length < Number(args.clips); i += stri
 }
 console.log(`hosts: ${hosts.length} pieces of up to ${args.seconds} s from ${files.length} files; ${rate} Hz mono; strength ${args.strength}`);
 
-const tally = new Map<string, { found: number; total: number; scores: number[] }>();
+const tally = new Map<string, { found: number; total: number; scores: number[]; balance?: number }>();
 const nulls: number[] = [];
+const balanceNulls: number[] = [];
 let nullHits = 0;
 const ratios: number[] = [];
 let embedMs = 0;
@@ -149,6 +150,7 @@ try {
       detectMs += performance.now() - started;
       detectSeconds += sound.length / rate;
       nulls.push(verdict.score);
+      balanceNulls.push(verdict.balanceScore ?? 0);
       if (verdict.detected) nullHits++;
     }
     for (const [name, attack] of Object.entries(attacks)) {
@@ -160,6 +162,7 @@ try {
         entry.total++;
         if (verdict.detected) entry.found++;
         entry.scores.push(verdict.score);
+        if (verdict.layer === "balance") entry.balance = (entry.balance ?? 0) + 1;
         tally.set(name, entry);
       } catch (error) {
         console.log(`  ${name}: ${String(error).split("\n")[0]}`);
@@ -172,7 +175,7 @@ try {
 }
 
 console.log(`sound over mark: median ${median(ratios).toFixed(1)} dB (lowest ${Math.min(...ratios).toFixed(1)}); embedding ${(embedMs / embedSeconds).toFixed(1)} ms and detection ${(detectMs / detectSeconds).toFixed(1)} ms per second of sound`);
-console.log(`unmarked or wrong key: ${nullHits}/${nulls.length} detections; highest score ${Math.max(...nulls).toFixed(2)}, median ${median(nulls).toFixed(2)}`);
+console.log(`unmarked or wrong key: ${nullHits}/${nulls.length} detections; sequence: highest score ${Math.max(...nulls).toFixed(2)}, median ${median(nulls).toFixed(2)}; band balance (searched): highest ${Math.max(...balanceNulls).toFixed(2)}, median ${median(balanceNulls).toFixed(2)}`);
 for (const [name, entry] of tally) {
-  console.log(`${name.padEnd(78)} ${String(entry.found).padStart(3)}/${entry.total}   score median ${median(entry.scores).toFixed(1)}, lowest ${Math.min(...entry.scores).toFixed(1)}`);
+  console.log(`${name.padEnd(78)} ${String(entry.found).padStart(3)}/${entry.total}   score median ${median(entry.scores).toFixed(1)}, lowest ${Math.min(...entry.scores).toFixed(1)}${entry.balance ? `   (${entry.balance} by the band balance)` : ""}`);
 }

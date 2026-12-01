@@ -3,6 +3,8 @@ export {
   AUDIO_MARK_LEVEL,
   AUDIO_MARK_SCHEME,
   AUDIO_STRETCH_CUT,
+  BALANCE_CUT,
+  BALANCE_SEARCH_CUT,
   createAudioMarker,
   deriveAudioKey,
   detectAudioMark,

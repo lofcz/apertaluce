@@ -20,6 +20,7 @@
  * module works on samples: decoding and encoding are the host's business.
  */
 import { fft } from "../fft.ts";
+import { BALANCE_RATE, createBalanceStage, deriveBalanceKey, readBalance, searchBalance, type BalanceKey, type Stage } from "./balance.ts";
 import { resample } from "./resample.ts";
 
 /** Bump when the sequence layout changes; old keys keep detecting old sound. */
@@ -48,6 +49,8 @@ export interface AudioKey {
   table: Float32Array;
   /** conj(FFT) of one period at {@link RATE}. */
   spectrum: Float64Array;
+  /** The grid of the second layer (balance.ts). */
+  balance: BalanceKey;
   id: string;
 }
 
@@ -110,7 +113,7 @@ export async function deriveAudioKey(secret: Uint8Array | string, id = "k1"): Pr
     spectrum[2 * k] = coarse[2 * k]! * norm;
     spectrum[2 * k + 1] = -coarse[2 * k + 1]! * norm;
   }
-  return { table, spectrum, id };
+  return { table, spectrum, balance: deriveBalanceKey(random), id };
 }
 
 /** The sequence at `position` samples of {@link RATE} (any real number), by cubic interpolation in the fine table. */
@@ -188,8 +191,10 @@ function smoothedPower(spectrum: Float64Array, analysis: Analysis, prefix: Float
 // ─── Embedding ────────────────────────────────────────────────────────────────
 
 export interface AudioMarkOptions {
-  /** Multiplies the level; 1 is the tuned default. */
+  /** Multiplies the level of the sequence; 1 is the tuned default. */
   strength?: number;
+  /** `false` leaves out the second layer (balance.ts) and its delay of about a fifth of a second. */
+  balance?: boolean;
 }
 
 export interface AudioMarker {
@@ -208,6 +213,25 @@ export interface AudioMarker {
  * mono mix-down.
  */
 export function createAudioMarker(key: AudioKey, sampleRate: number, options: AudioMarkOptions = {}): AudioMarker {
+  const sequence = createSequenceStage(key, sampleRate, options);
+  if (options.balance === false) return sequence;
+  // The band balance is set first; the sequence is laid over the result.
+  const balance = createBalanceStage(key.balance, sampleRate);
+  return {
+    delay: balance.delay + sequence.delay,
+    process: (input) => sequence.process(balance.process(input)),
+    flush() {
+      const head = sequence.process(balance.flush());
+      const tail = sequence.flush();
+      const out = new Float32Array(head.length + tail.length);
+      out.set(head);
+      out.set(tail, head.length);
+      return out;
+    },
+  };
+}
+
+function createSequenceStage(key: AudioKey, sampleRate: number, options: AudioMarkOptions): Stage {
   const analysis = analysisFor(sampleRate);
   const { size, hop, window, first, last, weight } = analysis;
   const level = AUDIO_MARK_LEVEL * (options.strength ?? 1);
@@ -340,6 +364,13 @@ export interface AudioMarkResult {
   /** Seconds of sound the best score was read from, and where they start. */
   seconds: number;
   start: number;
+  /** Which layer answered: the sequence (exact copies), or the band balance (copies at another tempo or pitch). */
+  layer: "sequence" | "balance" | "none";
+  /** Read from the band balance: how much faster the copy plays, and its pitch shift in semitones. */
+  tempo?: number;
+  pitch?: number;
+  /** The best agreement of the band balance, whatever layer answered. */
+  balanceScore?: number;
   keyId: string;
 }
 
@@ -350,6 +381,9 @@ export interface AudioMarkResult {
  */
 export const AUDIO_CUT = 6.5;
 export const AUDIO_STRETCH_CUT = 7;
+/** Cuts of the band balance: read as it is (256 looks), and searched over tempo and pitch (about half a million). */
+export const BALANCE_CUT = 7;
+export const BALANCE_SEARCH_CUT = 8.5;
 
 /** Periods per stretch when a long sound is also read piece by piece. */
 const STRETCH = 4;
@@ -357,6 +391,8 @@ const STRETCH = 4;
 const FLOOR = 0.3;
 
 export interface AudioDetectOptions {
+  /** `false` skips the search over tempo and pitch, which costs a few seconds on sound that carries no mark. */
+  search?: boolean;
   /** @internal */
   floor?: number;
 }
@@ -446,8 +482,21 @@ export function detectAudioMark(channels: Float32Array | Float32Array[], sampleR
     mono = new Float32Array(channels[0]?.length ?? 0);
     for (const channel of channels) for (let i = 0; i < mono.length; i++) mono[i]! += (channel[i] ?? 0) / channels.length;
   } else mono = channels;
-  const sound = whiten(resample(mono, sampleRate, RATE), options.floor ?? FLOOR);
-  const none: AudioMarkResult = { detected: false, score: 0, cut: AUDIO_CUT, seconds: sound.length / RATE, start: 0, keyId: key.id };
+  const plain = resample(mono, sampleRate, RATE);
+  const sequence = detectSequence(whiten(plain, options.floor ?? FLOOR), key);
+  if (sequence.detected || plain.length < 2 * BALANCE_RATE) return sequence;
+  let reading = readBalance(plain, key.balance);
+  let cut = BALANCE_CUT;
+  if (reading.score < cut && options.search !== false) {
+    reading = searchBalance(plain, key.balance);
+    cut = BALANCE_SEARCH_CUT;
+  }
+  if (reading.score < cut) return { ...sequence, balanceScore: reading.score };
+  return { detected: true, score: reading.score, cut, seconds: plain.length / RATE, start: 0, layer: "balance", tempo: reading.tempo, pitch: 12 * reading.pitch, balanceScore: reading.score, keyId: key.id };
+}
+
+function detectSequence(sound: Float32Array, key: AudioKey): AudioMarkResult {
+  const none: AudioMarkResult = { detected: false, score: 0, cut: AUDIO_CUT, seconds: sound.length / RATE, start: 0, layer: "none", keyId: key.id };
   if (sound.length < RATE / 4) return none;
 
   const blocks = Math.ceil(sound.length / PERIOD);
@@ -456,7 +505,7 @@ export function detectAudioMark(channels: Float32Array | Float32Array[], sampleR
   const whole = new Float64Array(PERIOD);
   for (let i = 0; i < sound.length; i++) whole[i % PERIOD]! += sound[i]!;
   const full = correlate(whole, key, grid, scratch);
-  let best: AudioMarkResult = { ...none, score: full.score, detected: full.score >= AUDIO_CUT };
+  let best: AudioMarkResult = { ...none, score: full.score, detected: full.score >= AUDIO_CUT, layer: full.score >= AUDIO_CUT ? "sequence" : "none" };
   if (best.detected || blocks < STRETCH + 2) return best;
 
   const fold = new Float64Array(PERIOD);
@@ -467,7 +516,7 @@ export function detectAudioMark(channels: Float32Array | Float32Array[], sampleR
     for (let i = from; i < to; i++) fold[i % PERIOD]! += sound[i]!;
     const stretch = correlate(fold, key, grid, scratch);
     if (stretch.score >= AUDIO_STRETCH_CUT && stretch.score > best.score) {
-      best = { detected: true, score: stretch.score, cut: AUDIO_STRETCH_CUT, seconds: (to - from) / RATE, start: from / RATE, keyId: key.id };
+      best = { detected: true, score: stretch.score, cut: AUDIO_STRETCH_CUT, seconds: (to - from) / RATE, start: from / RATE, layer: "sequence", keyId: key.id };
     }
   }
   return best;
