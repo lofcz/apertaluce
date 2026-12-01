@@ -22,6 +22,7 @@
  * the key; the mark carries one bit (ours / not ours) per key.
  */
 import { fft2d, toComplex } from "../fft.ts";
+import { pixelKernel } from "./kernel.ts";
 
 export interface RgbaImage {
   data: Uint8Array | Uint8ClampedArray;
@@ -325,29 +326,46 @@ const EDGE_FREE = 6;
 const EDGE_CEIL = 3;
 const EDGE_COARSE = 0.8;
 
-/** Lowest value within `radius` cells, separable. */
+/** Lowest value within `radius` cells: the lowest of three neighbours, taken `radius` times along each axis. */
 function minFilter(src: Float32Array, width: number, height: number, radius: number): Float32Array {
-  const tmp = new Float32Array(src.length);
-  const out = new Float32Array(src.length);
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    for (let x = 0; x < width; x++) {
-      let low = Infinity;
-      const to = Math.min(width - 1, x + radius);
-      for (let k = Math.max(0, x - radius); k <= to; k++) if (src[row + k]! < low) low = src[row + k]!;
-      tmp[row + x] = low;
+  let from: Float32Array = src;
+  let to: Float32Array = new Float32Array(src.length);
+  const spare: Float32Array = new Float32Array(src.length);
+  const swap = () => {
+    const next = from === src ? spare : from;
+    from = to;
+    to = next;
+  };
+  for (let pass = 0; pass < radius && width > 1; pass++) {
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      const end = row + width - 1;
+      to[row] = from[row]! < from[row + 1]! ? from[row]! : from[row + 1]!;
+      for (let i = row + 1; i < end; i++) {
+        let low = from[i]!;
+        if (from[i - 1]! < low) low = from[i - 1]!;
+        if (from[i + 1]! < low) low = from[i + 1]!;
+        to[i] = low;
+      }
+      to[end] = from[end]! < from[end - 1]! ? from[end]! : from[end - 1]!;
     }
+    swap();
   }
-  for (let y = 0; y < height; y++) {
-    const from = Math.max(0, y - radius);
-    const to = Math.min(height - 1, y + radius);
-    for (let x = 0; x < width; x++) {
-      let low = Infinity;
-      for (let k = from; k <= to; k++) if (tmp[k * width + x]! < low) low = tmp[k * width + x]!;
-      out[y * width + x] = low;
+  for (let pass = 0; pass < radius && height > 1; pass++) {
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      const up = (y > 0 ? y - 1 : 0) * width;
+      const down = (y < height - 1 ? y + 1 : y) * width;
+      for (let x = 0; x < width; x++) {
+        let low = from[row + x]!;
+        if (from[up + x]! < low) low = from[up + x]!;
+        if (from[down + x]! < low) low = from[down + x]!;
+        to[row + x] = low;
+      }
     }
+    swap();
   }
-  return out;
+  return from === src ? src.slice() : from;
 }
 
 /** 3×3 mean, separable; at the border, of the cells that exist. */
@@ -379,7 +397,7 @@ function blur3(src: Float32Array, width: number, height: number): Float32Array {
  * are smooth, or follow a stroke cell by cell; every pixel takes its cell's
  * value). `strength` is folded in.
  */
-function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStrength: number): { coarse: Float32Array; fine: Float32Array; low: Float32Array; stroke: Uint8Array; width: number; height: number } {
+function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStrength: number): { coarse: Float32Array; fine: Float32Array; low: Float32Array; stroke: Uint8Array; width: number; height: number; small: Float32Array; smallLow: Float32Array; smallWidth: number; smallHeight: number } {
   const { data, width, height } = image;
   const mw = Math.ceil(width / factor);
   const mh = Math.ceil(height / factor);
@@ -389,18 +407,23 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStr
   const fullW = Math.floor(width / factor);
   const fullH = Math.floor(height / factor);
   if (factor === 2) {
-    // The usual case (pictures of about a megapixel), unrolled.
+    // The usual case (pictures of about a megapixel), unrolled; brightness in 1024ths.
     const down = 4 * width;
     for (let my = 0; my < fullH; my++) {
       let p = 8 * my * width;
       for (let i = my * mw, end = i + fullW; i < end; i++, p += 8) {
-        const a = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
-        const b = 0.299 * data[p + 4]! + 0.587 * data[p + 5]! + 0.114 * data[p + 6]!;
-        const c = 0.299 * data[p + down]! + 0.587 * data[p + down + 1]! + 0.114 * data[p + down + 2]!;
-        const d = 0.299 * data[p + down + 4]! + 0.587 * data[p + down + 5]! + 0.114 * data[p + down + 6]!;
-        const m = (a + b + c + d) * 0.25;
-        mean[i] = m;
-        fine[i] = (Math.abs(a - m) + Math.abs(b - m) + Math.abs(c - m) + Math.abs(d - m)) * 0.25;
+        const a = 306 * data[p]! + 601 * data[p + 1]! + 117 * data[p + 2]!;
+        const b = 306 * data[p + 4]! + 601 * data[p + 5]! + 117 * data[p + 6]!;
+        const c = 306 * data[p + down]! + 601 * data[p + down + 1]! + 117 * data[p + down + 2]!;
+        const d = 306 * data[p + down + 4]! + 601 * data[p + down + 5]! + 117 * data[p + down + 6]!;
+        const sum = a + b + c + d;
+        mean[i] = sum * (1 / 4096);
+        // |4a − sum| is sixteen times the deviation of a in grey levels × 1024 / 4.
+        const da = 4 * a - sum;
+        const db = 4 * b - sum;
+        const dc = 4 * c - sum;
+        const dd = 4 * d - sum;
+        fine[i] = ((da < 0 ? -da : da) + (db < 0 ? -db : db) + (dc < 0 ? -dc : dc) + (dd < 0 ? -dd : dd)) * (1 / 16384);
       }
     }
   }
@@ -415,7 +438,7 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStr
       for (let y = my * factor; y < yEnd; y++) {
         let p = 4 * (y * width + mx * factor);
         for (let x = mx * factor; x < xEnd; x++, p += 4) {
-          const v = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
+          const v = (306 * data[p]! + 601 * data[p + 1]! + 117 * data[p + 2]!) * (1 / 1024);
           cell[n++] = v;
           sum += v;
         }
@@ -477,6 +500,8 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStr
   const low = new Float32Array(mw * mh);
   const stroke = new Uint8Array(mw * mh);
   const coarse = new Float32Array(mw * mh);
+  // About how strongly the lowest rings will be written in each cell of the small copy.
+  const smallLow = new Float32Array(pw * ph);
   for (let my = 0; my < mh; my++) {
     const from = (my >> 1) * pw;
     for (let mx = 0, i = my * mw; mx < mw; mx++, i++) {
@@ -488,16 +513,271 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStr
       const onEdge = step > 0 ? Math.min(EDGE_CEIL, EDGE_SHARE * step) : 0;
       // A stroke has flat ground beside it. In texture every pixel is a step, and the lowest rings
       // would lie over the whole of it as a film.
-      if (step > 0 && texture < STROKE_TEXTURE_MAX) stroke[i] = 1;
+      const onStroke = step > 0 && texture < STROKE_TEXTURE_MAX;
+      if (onStroke) stroke[i] = 1;
       // What ground that changes by c grey levels hides of a pattern at its own scale: about
       // c^0.7 times the bare threshold^0.3 (Watson's rule for a masked coefficient); half of it is used.
       const crowd = busy[from + (mx >> 1)]!;
       low[i] = crowd > LOW_FREE ? lowStrength * LOW_HIDES[crowd >= 64 ? 255 : (crowd * 4) | 0]! : 0;
+      smallLow[from + (mx >> 1)]! += 0.25 * (low[i]! + (onStroke ? lowStrength * 0.5 * Math.min(EDGE_LOW_CEIL, 1.25 * EDGE_SHIFT * fine[i]!) : 0));
       coarse[i] = strength * Math.max(Math.min(COARSE_CEIL, COARSE_FLOOR + COARSE_SLOPE * texture), EDGE_COARSE * onEdge);
       fine[i] = strength * Math.min(FINE_CEIL, Math.max(FINE_SLOPE * texture, onEdge));
     }
   }
-  return { coarse, fine, low, stroke, width: mw, height: mh };
+  return { coarse, fine, low, stroke, width: mw, height: mh, small: pooledMean, smallLow, smallWidth: pw, smallHeight: ph };
+}
+
+/**
+ * The amplitude of the shaped pattern against the keyed one's (see shapeLow). Measured on 29
+ * pictures, thumbnails of 512 to 256 px, under one detector (docs/MEASURED.md): the keyed
+ * pattern at 1 was found in 106 of 145, the shaped one in 116 at 1, 103 at 0.8, 85 at 0.7.
+ * At 0.8 it finds what the keyed one found, for a fifth less amplitude.
+ */
+const SHAPED_LEVEL = 0.8;
+/**
+ * What stands in a ring bin of a small copy besides the picture (the change JPEG and the
+ * reduction make), as a share of the picture's mean there. It keeps a bin the picture leaves
+ * nearly empty from counting as won by a breath of pattern.
+ */
+const SHAPED_NOISE = 0.4;
+/** The fold of the small copy, bins a side; the rings the pattern may use; the steps it grows in. */
+const SHAPED_GRID = 64;
+const SHAPED_TOP = 13;
+const SHAPED_STEPS = 8;
+
+interface LowSpectrum {
+  /** FFT of the whole reference tile; what an inverse transform has to be multiplied by. */
+  tile: Float64Array;
+  back: number;
+  /** Half of the bins a small copy keeps (the other half is their mirror image). */
+  fu: Int16Array;
+  fv: Int16Array;
+  /** Energy of the keyed low tile over those bins. */
+  energy: number;
+}
+
+const lowSpectra = new WeakMap<PixelKey, LowSpectrum>();
+
+function lowSpectrum(key: PixelKey): LowSpectrum {
+  const cached = lowSpectra.get(key);
+  if (cached) return cached;
+  const low = toComplex(key.low, TILE);
+  fft2d(low, TILE);
+  const tile = toComplex(key.tile, TILE);
+  fft2d(tile, TILE);
+  const probe = low.slice();
+  fft2d(probe, TILE, true);
+  let at = 0;
+  for (let i = 1; i < TILE * TILE; i++) if (Math.abs(key.low[i]!) > Math.abs(key.low[at]!)) at = i;
+  const back = key.low[at]! / probe[2 * at]!;
+  const fu: number[] = [];
+  const fv: number[] = [];
+  let energy = 0;
+  for (let v = 0; v <= SHAPED_TOP; v++) {
+    for (let u = -SHAPED_TOP; u <= SHAPED_TOP; u++) {
+      if (v === 0 && u <= 0) continue;
+      const radius = Math.hypot(u, v);
+      if (radius <= BAND_LO - 1 || radius > SHAPED_TOP + 0.9) continue;
+      fu.push(u);
+      fv.push(v);
+      const i = 2 * (v * TILE + ((u + TILE) % TILE));
+      energy += low[i]! ** 2 + low[i + 1]! ** 2;
+    }
+  }
+  const made = { tile, back, fu: Int16Array.from(fu), fv: Int16Array.from(fv), energy };
+  lowSpectra.set(key, made);
+  return made;
+}
+
+/** A small copy of the picture, whitened and folded along the tile: `grid` is SHAPED_GRID a side; `reach` is how much of a unit of pattern arrives in it. */
+interface SmallFold {
+  grid: ArrayLike<number>;
+  reach: number;
+}
+
+/** Where each column and row of the small copy falls in the fold: its bin and its share of the next one. */
+function foldAxes(w: number, h: number, cellPixels: number, short: number, into?: { bin0: Int32Array; share: Float32Array; rowOf: Int32Array; wyOf: Float64Array }) {
+  const axes = into ?? { bin0: new Int32Array(w), share: new Float32Array(w), rowOf: new Int32Array(h), wyOf: new Float64Array(h) };
+  const G = SHAPED_GRID;
+  const unitsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
+  for (let x = 0; x < w; x++) {
+    const pos = ((((x * cellPixels + (cellPixels - 1) / 2) * unitsPerPixel) % TILE) * G) / TILE;
+    axes.bin0[x] = Math.floor(pos) % G;
+    axes.share[x] = pos - Math.floor(pos);
+  }
+  for (let y = 0; y < h; y++) {
+    const pos = ((((y * cellPixels + (cellPixels - 1) / 2) * unitsPerPixel) % TILE) * G) / TILE;
+    axes.rowOf[y] = Math.floor(pos);
+    axes.wyOf[y] = pos - Math.floor(pos);
+  }
+  return axes;
+}
+
+/** The small copy as the detector will see it (the kernel has the same in `fold`). */
+function foldSmallCopy(amp: { small: Float32Array; smallLow: Float32Array; smallWidth: number; smallHeight: number }, cellPixels: number, short: number): SmallFold {
+  const { small, smallLow, smallWidth: w, smallHeight: h } = amp;
+  // The detector's whitening, in cells of the small copy.
+  const lowpass = boxBlur(boxBlur(small, w, h, 4), w, h, 4);
+  const residual = new Float32Array(w * h);
+  const energy = new Float32Array(w * h);
+  for (let i = 0; i < residual.length; i++) {
+    residual[i] = small[i]! - lowpass[i]!;
+    energy[i] = residual[i]! * residual[i]!;
+  }
+  const local = boxBlur(energy, w, h, 6);
+  // Folded along the tile, each cell shared between the bins nearest its centre.
+  const G = SHAPED_GRID;
+  const sum = new Float64Array(G * G);
+  const count = new Float64Array(G * G);
+  const { bin0, share, rowOf, wyOf } = foldAxes(w, h, cellPixels, short);
+  let reach = 0;
+  for (let y = 0; y < h; y++) {
+    const rowA = (rowOf[y]! % G) * G;
+    const rowB = ((rowOf[y]! + 1) % G) * G;
+    const wy = wyOf[y]!;
+    for (let x = 0, i = y * w; x < w; x++, i++) {
+      const spread = 1 / Math.sqrt(local[i]! + 1.5);
+      let v = residual[i]! * spread;
+      if (v > 3) v = 3;
+      else if (v < -3) v = -3;
+      reach += smallLow[i]! * spread;
+      const a = bin0[x]!;
+      const b = a + 1 === G ? 0 : a + 1;
+      const wx = share[x]!;
+      sum[rowA + a]! += v * (1 - wx) * (1 - wy);
+      count[rowA + a]! += (1 - wx) * (1 - wy);
+      sum[rowA + b]! += v * wx * (1 - wy);
+      count[rowA + b]! += wx * (1 - wy);
+      sum[rowB + a]! += v * (1 - wx) * wy;
+      count[rowB + a]! += (1 - wx) * wy;
+      sum[rowB + b]! += v * wx * wy;
+      count[rowB + b]! += wx * wy;
+    }
+  }
+  const grid = new Float64Array(G * G);
+  for (let i = 0; i < G * G; i++) grid[i] = count[i]! > 0 ? sum[i]! / count[i]! : 0;
+  return { grid, reach: reach / (w * h) };
+}
+
+/** Too small a copy to work on. */
+const SHAPED_MIN_CELLS = 48;
+
+function informedLow(key: PixelKey, amp: { small: Float32Array; smallLow: Float32Array; smallWidth: number; smallHeight: number }, cellPixels: number, short: number): Float32Array | null {
+  if (amp.smallWidth < SHAPED_MIN_CELLS || amp.smallHeight < SHAPED_MIN_CELLS) return null;
+  return shapeLow(key, foldSmallCopy(amp, cellPixels, short), cellPixels, short);
+}
+
+/**
+ * The lowest rings, shaped for this picture. The detector reads a small copy by the phase of
+ * each ring bin of its folded, whitened pixels, and the picture's own content sits in those
+ * bins already. A keyed pattern written blind spends most of its energy on bins where the
+ * picture is far stronger (nothing moves) or already agrees with the key (nothing to gain).
+ * Here the small copy is worked out first (the picture reduced to a quarter, whitened and
+ * folded as the detector does it) and each bin gets what turns its phase toward the key's for
+ * the least energy: mostly a push across the picture's own component, not along the key's.
+ * Returns null where there is too little picture to work on; the keyed pattern is used then.
+ */
+function shapeLow(key: PixelKey, fold: SmallFold, cellPixels: number, short: number): Float32Array | null {
+  const reach = fold.reach;
+  if (!(reach > 1e-4)) return null;
+  const G = SHAPED_GRID;
+  const host = new Float64Array(2 * G * G);
+  for (let i = 0; i < G * G; i++) host[2 * i] = fold.grid[i]!;
+  fft2d(host, G);
+
+  const low = lowSpectrum(key);
+  const bins = low.fu.length;
+  const periodCells = short / TILES_PER_SHORT_SIDE / cellPixels;
+  const periodPixels = short / TILES_PER_SHORT_SIDE;
+  const box = (f: number, n: number) => (Math.abs(f) < 1e-9 ? 1 : Math.sin(n * Math.PI * f) / (n * Math.sin(Math.PI * f)));
+  const sinc = (x: number) => (Math.abs(x) < 1e-9 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x));
+  // Per bin, turned so that the key's phase is the x axis: the picture's component (hx along
+  // the key, hy across), the weight the detector gives the bin, and what one unit of pattern
+  // coefficient adds to the fold there.
+  const ex = new Float64Array(bins);
+  const ey = new Float64Array(bins);
+  const weight = new Float64Array(bins);
+  const hx = new Float64Array(bins);
+  const hy = new Float64Array(bins);
+  const gain = new Float64Array(bins);
+  let noise = 0;
+  for (let k = 0; k < bins; k++) {
+    const u = low.fu[k]!;
+    const v = low.fv[k]!;
+    const tileAt = 2 * (v * TILE + ((u + TILE) % TILE));
+    const kr = low.tile[tileAt]!;
+    const ki = low.tile[tileAt + 1]!;
+    const kappa = Math.hypot(kr, ki) + 1e-30;
+    ex[k] = kr / kappa;
+    ey[k] = ki / kappa;
+    weight[k] = kappa;
+    const foldAt = 2 * (v * G + ((u + G) % G));
+    const smear = (sinc(u / G) * sinc(v / G)) ** 2;
+    const fr = host[foldAt]! / smear;
+    const fi = host[foldAt + 1]! / smear;
+    hx[k] = fr * ex[k]! + fi * ey[k]!;
+    hy[k] = fi * ex[k]! - fr * ey[k]!;
+    const highpass = 1 - (box(u / periodCells, 9) * box(v / periodCells, 9)) ** 2;
+    gain[k] = (reach * highpass * box(u / periodPixels, cellPixels) * box(v / periodPixels, cellPixels)) / 4;
+    noise += fr * fr + fi * fi;
+  }
+  noise = SHAPED_NOISE * SHAPED_NOISE * (noise / (2 * bins));
+  const budget = SHAPED_LEVEL * SHAPED_LEVEL * low.energy;
+  // The pattern's coefficients grow along the steepest rise of the predicted reading, a step
+  // of the energy at a time.
+  const zx = new Float64Array(bins);
+  const zy = new Float64Array(bins);
+  const dx = new Float64Array(bins);
+  const dy = new Float64Array(bins);
+  let spent = 0;
+  for (let step = 1; step <= SHAPED_STEPS; step++) {
+    let a = 0;
+    let b = 0;
+    for (let k = 0; k < bins; k++) {
+      const g = gain[k]!;
+      const x = hx[k]! + g * zx[k]!;
+      const y = hy[k]! + g * zy[k]!;
+      const d2 = x * x + y * y + noise;
+      const d3 = d2 * Math.sqrt(d2);
+      dx[k] = (g * weight[k]! * (y * y + noise)) / d3;
+      dy[k] = (-g * weight[k]! * x * y) / d3;
+      a += dx[k]! ** 2 + dy[k]! ** 2;
+      b += 2 * (zx[k]! * dx[k]! + zy[k]! * dy[k]!);
+    }
+    const wanted = budget * (step / SHAPED_STEPS) ** 2;
+    const tau = a > 0 ? (-b + Math.sqrt(Math.max(0, b * b - 4 * a * (spent - wanted)))) / (2 * a) : 0;
+    spent = 0;
+    for (let k = 0; k < bins; k++) {
+      let sx = tau * dx[k]!;
+      let sy = tau * dy[k]!;
+      // No move longer than half of what stands in the bin: past that the slope is no guide.
+      const g = gain[k]!;
+      const x = hx[k]! + g * zx[k]!;
+      const y = hy[k]! + g * zy[k]!;
+      const most = (0.5 * Math.sqrt(x * x + y * y + noise)) / (g + 1e-30);
+      const length = Math.hypot(sx, sy);
+      if (length > most) { sx *= most / length; sy *= most / length; }
+      zx[k]! += sx;
+      zy[k]! += sy;
+      spent += zx[k]! ** 2 + zy[k]! ** 2;
+    }
+  }
+  const grid = new Float64Array(2 * TILE * TILE);
+  for (let k = 0; k < bins; k++) {
+    const u = low.fu[k]!;
+    const v = low.fv[k]!;
+    const tileAt = 2 * (v * TILE + ((u + TILE) % TILE));
+    const mirrorAt = 2 * (((TILE - v) % TILE) * TILE + ((TILE - u) % TILE));
+    // Back from the key's axes to the grid's.
+    grid[tileAt] = zx[k]! * ex[k]! - zy[k]! * ey[k]!;
+    grid[tileAt + 1] = zx[k]! * ey[k]! + zy[k]! * ex[k]!;
+    grid[mirrorAt] = grid[tileAt]!;
+    grid[mirrorAt + 1] = -grid[tileAt + 1]!;
+  }
+  fft2d(grid, TILE, true);
+  const tile = new Float32Array(TILE * TILE);
+  for (let i = 0; i < tile.length; i++) tile[i] = grid[2 * i]! * low.back;
+  return tile;
 }
 
 /**
@@ -505,6 +785,108 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number, lowStr
  * Returns the PSNR of the change over the touched pixels.
  */
 export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOptions = {}): { psnr: number } {
+  return embedInKernel(image, key, options) ?? embedInScript(image, key, options);
+}
+
+/**
+ * Columns after which the tile repeats exactly: its period where that is a whole number of
+ * pixels (every usual size), the width where it is not.
+ */
+function tileSpan(short: number, width: number): number {
+  const period = short / TILES_PER_SHORT_SIDE;
+  return Number.isInteger(period) && period < width ? period : width;
+}
+
+/** Where column `x` falls in the tile, in tile cells. Columns a span apart get the very same number. */
+function tilePosition(x: number, span: number, width: number, cellsPerPixel: number): number {
+  return span < width ? (x % span) * cellsPerPixel : (x * cellsPerPixel) % TILE;
+}
+
+/** The constants the kernel takes, in the order of its enum (native/kernel.c). */
+const KERNEL_PARAMS = Float64Array.of(COARSE_FLOOR, COARSE_SLOPE, COARSE_CEIL, FINE_SLOPE, FINE_CEIL, DETAIL_FREE, LOW_FREE, LOW_REACH, STROKE_TEXTURE_MAX, EDGE_SHIFT, EDGE_LOW_CEIL, EDGE_SHARE, EDGE_FREE, EDGE_CEIL, EDGE_COARSE);
+/** Past this many pixels the script does the work: the kernel's memory, once grown, stays grown. */
+const KERNEL_MAX_PIXELS = 16_000_000;
+
+/** The same as {@link embedInScript}, pixel for pixel, with the two long loops run by the compiled kernel. Null when there is none. */
+function embedInKernel(image: RgbaImage, key: PixelKey, options: EmbedOptions): { psnr: number } | null {
+  const { data, width, height } = image;
+  if (width * height > KERNEL_MAX_PIXELS || width < 2 || height < 2) return null;
+  const kernel = pixelKernel();
+  if (!kernel) return null;
+  const short = Math.min(width, height);
+  const factor = Math.max(1, Math.round(short / 512));
+  const strength = options.strength ?? 1;
+  const lowStrength = strength * (options.thumbnail ?? 1);
+  const mw = Math.ceil(width / factor);
+  const mh = Math.ceil(height / factor);
+  const pw = Math.ceil(mw / 2);
+  const ph = Math.ceil(mh / 2);
+  const span = tileSpan(short, width);
+  const G = SHAPED_GRID;
+  kernel.reset();
+  // Everything the script writes is allocated before the kernel allocates its own.
+  const pData = kernel.alloc(4 * width * height);
+  const pTiles = kernel.alloc(3 * TILE * TILE * 4);
+  const pX0 = kernel.alloc(4 * span);
+  const pXw = kernel.alloc(4 * span);
+  const pY0 = kernel.alloc(4 * height);
+  const pWy = kernel.alloc(8 * height);
+  const pRows = kernel.alloc(3 * (TILE + 1) * 4);
+  const pPix = kernel.alloc(3 * (span + 1) * 8);
+  const pParams = kernel.alloc(8 * KERNEL_PARAMS.length);
+  const pHides = kernel.alloc(4 * LOW_HIDES.length);
+  const pMaps = kernel.alloc(4 * 8);
+  const pResult = kernel.alloc(8 * 2);
+  const pBin0 = kernel.alloc(4 * pw);
+  const pShare = kernel.alloc(4 * pw);
+  const pRowOf = kernel.alloc(4 * ph);
+  const pWyOf = kernel.alloc(8 * ph);
+  const pGrid = kernel.alloc(8 * G * G);
+  if (!pData || !pTiles || !pX0 || !pXw || !pY0 || !pWy || !pRows || !pPix || !pParams || !pHides || !pMaps || !pResult || !pBin0 || !pShare || !pRowOf || !pWyOf || !pGrid) return null;
+  let buffer = kernel.memory.buffer;
+  new Uint8Array(buffer, pData, 4 * width * height).set(data);
+  new Float64Array(buffer, pParams, KERNEL_PARAMS.length).set(KERNEL_PARAMS);
+  new Float32Array(buffer, pHides, LOW_HIDES.length).set(LOW_HIDES);
+  kernel.amplitude(pData, width, height, factor, strength, lowStrength, pParams, pHides, pMaps);
+  // The kernel allocated its maps in there: the memory may have moved, here and after the fold.
+  buffer = kernel.memory.buffer;
+  let lowTile: Float32Array = key.low;
+  if (lowStrength > 0 && pw >= SHAPED_MIN_CELLS && ph >= SHAPED_MIN_CELLS) {
+    const maps = new Uint32Array(buffer, pMaps, 8);
+    foldAxes(pw, ph, 2 * factor, short, { bin0: new Int32Array(buffer, pBin0, pw), share: new Float32Array(buffer, pShare, pw), rowOf: new Int32Array(buffer, pRowOf, ph), wyOf: new Float64Array(buffer, pWyOf, ph) });
+    const reach = kernel.fold(maps[4]!, maps[5]!, pw, ph, pBin0, pShare, pRowOf, pWyOf, G, pGrid) / (pw * ph);
+    buffer = kernel.memory.buffer;
+    lowTile = shapeLow(key, { grid: new Float64Array(buffer, pGrid, G * G), reach }, 2 * factor, short) ?? key.low;
+  }
+  const tiles = new Float32Array(buffer, pTiles, 3 * TILE * TILE);
+  tiles.set(key.coarse, 0);
+  tiles.set(key.fine, TILE * TILE);
+  tiles.set(lowTile, 2 * TILE * TILE);
+  const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
+  const x0 = new Int32Array(buffer, pX0, span);
+  const xw = new Float32Array(buffer, pXw, span);
+  for (let x = 0; x < span; x++) {
+    const pos = tilePosition(x, span, width, cellsPerPixel);
+    x0[x] = Math.floor(pos);
+    xw[x] = pos - x0[x]!;
+  }
+  const y0 = new Int32Array(buffer, pY0, height);
+  const wy = new Float64Array(buffer, pWy, height);
+  for (let y = 0; y < height; y++) {
+    const pos = (y * cellsPerPixel) % TILE;
+    y0[y] = Math.floor(pos);
+    wy[y] = pos - y0[y]!;
+  }
+  kernel.apply(pData, width, height, factor, pMaps, pTiles, pX0, pXw, span, pY0, pWy, pRows, pPix, EDGE_SHIFT * lowStrength, EDGE_LOW_CEIL * lowStrength, pResult);
+  buffer = kernel.memory.buffer;
+  data.set(new Uint8Array(buffer, pData, 4 * width * height));
+  const result = new Float64Array(buffer, pResult, 2);
+  const mse = result[1]! ? result[0]! / result[1]! : 0;
+  return { psnr: mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity };
+}
+
+/** The embedder in script alone: the reference the kernel is held to, and what runs where there is no kernel. */
+function embedInScript(image: RgbaImage, key: PixelKey, options: EmbedOptions = {}): { psnr: number } {
   const { data, width, height } = image;
   const short = Math.min(width, height);
   const factor = Math.max(1, Math.round(short / 512));
@@ -514,18 +896,20 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
   const fineAmp = amplitude.fine;
   const lowAmp = amplitude.low;
   const onStroke = amplitude.stroke;
+  const lowTile = (lowStrength > 0 ? informedLow(key, amplitude, 2 * factor, short) : null) ?? key.low;
   const edgeShift = EDGE_SHIFT * lowStrength;
   const edgeCeil = EDGE_LOW_CEIL * lowStrength;
   const down = 4 * width;
 
   // Tile phase per column / row: the period is short / TILES_PER_SHORT_SIDE pixels.
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
+  const span = tileSpan(short, width);
   const x0 = new Int32Array(width);
   const xw = new Float32Array(width);
   // The amplitude cell of each column.
   const cellOf = new Int32Array(width);
   for (let x = 0; x < width; x++) {
-    const pos = (x * cellsPerPixel) % TILE;
+    const pos = tilePosition(x, span, width, cellsPerPixel);
     x0[x] = Math.floor(pos);
     xw[x] = pos - x0[x]!;
     cellOf[x] = Math.floor(x / factor);
@@ -546,7 +930,7 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
     for (let c = 0; c < TILE; c++) {
       coarseRow[c] = key.coarse[rowA + c]! * (1 - wy) + key.coarse[rowB + c]! * wy;
       fineRow[c] = key.fine[rowA + c]! * (1 - wy) + key.fine[rowB + c]! * wy;
-      lowRow[c] = key.low[rowA + c]! * (1 - wy) + key.low[rowB + c]! * wy;
+      lowRow[c] = lowTile[rowA + c]! * (1 - wy) + lowTile[rowB + c]! * wy;
     }
     coarseRow[TILE] = coarseRow[0]!;
     fineRow[TILE] = fineRow[0]!;
@@ -574,8 +958,8 @@ export function embedPixelMark(image: RgbaImage, key: PixelKey, options: EmbedOp
       }
       if (lowest > 0) change += lowest * (lowRow[cx]! + (lowRow[cx + 1]! - lowRow[cx]!) * wx);
       // Dithered rounding: the mean change is the wanted one even where that is a fraction of a level.
-      const delta = Math.floor(change + (seed >>> 8) / 16777216);
-      if (delta === 0) continue;
+      // (No branch on the change being nothing: on flat colour that is a coin toss a pixel.)
+      const delta = Math.floor(change + (seed >>> 8) * (1 / 16777216));
       const r = data[p]! + delta;
       const g = data[p + 1]! + delta;
       const b = data[p + 2]! + delta;
@@ -638,6 +1022,8 @@ export interface PixelMarkResult {
   /** Rotation of the copy in degrees (0–360) and whether it is mirrored, when the search found them. */
   rotation?: number;
   mirrored?: boolean;
+  /** The cut `score` was held against (for a copy that is not found: of the test that came nearest). */
+  cut: number;
   keyId: string;
 }
 
@@ -655,6 +1041,14 @@ export interface PixelMarkResult {
  * 6.5. Both are extrapolations, not counts.
  */
 export const ALIGNED_CUT = 6.5;
+/**
+ * The first aligned test, the copy's own frame at its own proportions, is one hypothesis and
+ * not fourteen, and it is the one a thumbnail is found by. Measured on unmarked pictures
+ * reduced to 512, 400, 320 and 256 px as JPEG, 40 keys: 128,800 scores, highest 5.03, one over
+ * 5, 8 over 4.5, 79 over 4; the tail follows a normal one with about 20 looks, which puts
+ * passing 5.8 at about 1 in ten million (extrapolated).
+ */
+export const FRAME_CUT = 5.8;
 export const SEARCH_CUT = 7.5;
 
 /** Shorter sides (pixels) pictures are generated in; used when a copy is an unscaled piece of one. */
@@ -1029,7 +1423,7 @@ const gridFor = (period: number) => (period >= 96 ? 128 : period >= 40 ? 64 : 32
 
 /** Looks for the mark of `key` in `image`. */
 export function detectPixelMark(image: RgbaImage, key: PixelKey, options: DetectOptions = {}): PixelMarkResult {
-  const none: PixelMarkResult = { detected: false, score: 0, mode: "none", keyId: key.id };
+  const none: PixelMarkResult = { detected: false, score: 0, mode: "none", cut: SEARCH_CUT, keyId: key.id };
   if (Math.min(image.width, image.height) < 48) return none;
 
   // 1. The copy kept the frame: the period follows from its size.
@@ -1037,7 +1431,11 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   const scratch = foldScratch(Math.max(w.width, image.width));
   let aligned: FoldPeak & { period: [number, number] } = { score: -Infinity, shift: [0, 0], period: [0, 0] };
   const tried = new Set<string>();
+  let own: typeof aligned | null = null;
+  let first = true;
   for (const aspect of [w.width / w.height, ...KNOWN_ASPECTS]) {
+    const isOwn = first;
+    first = false;
     const px = w.width / (TILES_PER_SHORT_SIDE * Math.max(1, aspect));
     const py = w.height / (TILES_PER_SHORT_SIDE * Math.max(1, 1 / aspect));
     const id = `${px.toFixed(2)}:${py.toFixed(2)}`;
@@ -1047,12 +1445,22 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
     const plan = bandPlan(key, n);
     crossSpectrum(w, plan, [1 / px, 0], [0, 1 / py], n, scratch);
     const peak = scoreNearZero(plan, scratch, n);
+    if (isOwn) own = { ...peak, period: [px * w.factor, py * w.factor] };
     if (peak.score > aligned.score) aligned = { ...peak, period: [px * w.factor, py * w.factor] };
   }
-  if (aligned.score >= ALIGNED_CUT) {
-    return { detected: true, score: aligned.score, mode: "aligned", period: aligned.period, keyId: key.id };
+  if (own && own.score >= FRAME_CUT) {
+    return { detected: true, score: own.score, mode: "aligned", period: own.period, cut: FRAME_CUT, keyId: key.id };
   }
-  if (options.alignedOnly) return { ...none, score: Math.max(0, aligned.score) };
+  if (aligned.score >= ALIGNED_CUT) {
+    return { detected: true, score: aligned.score, mode: "aligned", period: aligned.period, cut: ALIGNED_CUT, keyId: key.id };
+  }
+  // Not found: the score reported is that of the test that came nearest its cut.
+  const nearest = (...tests: Array<[number, number]>): PixelMarkResult => {
+    let best = tests[0]!;
+    for (const test of tests) if (test[0] / test[1] > best[0] / best[1]) best = test;
+    return { ...none, score: Math.max(0, best[0]), cut: best[1] };
+  };
+  if (options.alignedOnly) return nearest([own?.score ?? 0, FRAME_CUT], [aligned.score, ALIGNED_CUT]);
 
   // 1b. A piece cut out of a picture of a usual size and not scaled: the period is the picture's,
   // only the offset is unknown. The fine part of the mark is read in full, which the next two
@@ -1078,7 +1486,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
       const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
       if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
     }
-    return { detected: true, score: cut.score, mode: "search", period: [cut.period, cut.period], rotation: 0, mirrored: false, keyId: key.id };
+    return { detected: true, score: cut.score, mode: "search", period: [cut.period, cut.period], rotation: 0, mirrored: false, cut: SEARCH_CUT, keyId: key.id };
   }
 
   // 2. Unknown geometry (crop, screen capture, rotation, mirror, stretch): the
@@ -1096,10 +1504,11 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
       period: [found.period[0] * coarse.factor, found.period[1] * coarse.factor],
       rotation: found.rotation,
       mirrored: found.mirrored,
+      cut: SEARCH_CUT,
       keyId: key.id,
     };
   }
-  return { ...none, score: Math.max(0, aligned.score, cut.score, found?.score ?? 0) };
+  return nearest([own?.score ?? 0, FRAME_CUT], [aligned.score, ALIGNED_CUT], [cut.score, SEARCH_CUT], [found?.score ?? 0, SEARCH_CUT]);
 }
 
 // ─── Geometry from the synchronisation peaks ──────────────────────────────────
@@ -1586,4 +1995,4 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
 }
 
 /** For the robustness bench and tests only. */
-export const __internals = { searchByPeaks, whiten, peakSpectrum, searchSquareGrids, searchAnyGrids, fitGrid, verifyGrid, constellationScore, foldScratch };
+export const __internals = { amplitudeMap, informedLow, embedInScript, embedInKernel, searchByPeaks, whiten, peakSpectrum, searchSquareGrids, searchAnyGrids, fitGrid, verifyGrid, constellationScore, foldScratch };

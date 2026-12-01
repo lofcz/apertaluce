@@ -10,7 +10,7 @@
  * mean as well as at the frames themselves. This module does not decode or
  * encode video: frames come from and go to whatever codec the host uses.
  */
-import { detectPixelMark, pixelMarkPlane, type DetectOptions, type PixelKey, type PixelMarkResult, type RgbaImage } from "../image/mark.ts";
+import { detectPixelMark, pixelMarkPlane, SEARCH_CUT, type DetectOptions, type PixelKey, type PixelMarkResult, type RgbaImage } from "../image/mark.ts";
 
 export interface FrameOverlayOptions {
   /**
@@ -80,7 +80,7 @@ function meanFrame(frames: readonly RgbaImage[]): RgbaImage {
  * video to pass, so keep it small.
  */
 export function detectFrameMark(frames: readonly RgbaImage[], key: PixelKey, options: DetectOptions & { singles?: number } = {}): FrameMarkResult {
-  if (!frames.length) return { detected: false, score: 0, mode: "none", keyId: key.id, source: "mean", frames: 0 };
+  if (!frames.length) return { detected: false, score: 0, mode: "none", cut: SEARCH_CUT, keyId: key.id, source: "mean", frames: 0 };
   const { singles = 2, ...detect } = options;
   let best: FrameMarkResult = { ...detectPixelMark(frames.length > 1 ? meanFrame(frames) : frames[0]!, key, detect), source: frames.length > 1 ? "mean" : 0, frames: frames.length };
   if (frames.length > 1 && !best.detected) {

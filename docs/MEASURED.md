@@ -1,5 +1,119 @@
 # Measured
 
+## Picture mark: less change for the same reading, and a compiled kernel (apertaluce 0.5, 2026-12-01)
+
+Three changes, none to the key or the scheme: pictures marked by 0.3.1 and 0.4.0 are read as before.
+
+**The part for thumbnails is shaped for the picture.** The detector reads a small copy by the
+phase of each ring bin of its folded, whitened pixels; the picture's own content already sits
+in those bins. A keyed pattern written blind spends most of its energy where the picture is far
+stronger or already agrees with the key. The embedder now works out the small copy first and
+gives each bin what turns its phase toward the key's for the least energy (informed embedding).
+
+**The copy's own frame has a cut of its own.** A thumbnail is found by the first aligned test:
+the copy's own frame at its own proportions, one hypothesis where the aligned cut of 6.5 was set
+for fourteen. Unmarked pictures reduced to 512, 400, 320 and 256 px as JPEG, 40 keys: 128,800
+scores, highest 5.03, 1 over 5, 8 over 4.5, 79 over 4; the tail follows a normal one with about
+20 looks, which puts passing 5.8 at about 1 in ten million (extrapolated). The cut is 5.8.
+`detectPixelMark` now returns the `cut` its score was held against.
+
+What each does, thumbnails of 512, 400, 320, 256 px as JPEG 80 and 400 px as WebP 75, 29
+pictures, found of 145 (one key; the last three columns are the mean S-CIELAB difference by set,
+samples · flat · soft):
+
+| pattern for thumbnails | cut | found | difference |
+| --- | --- | --- | --- |
+| none | | 3 | 0.43 · 0.18 · 0.35 |
+| keyed, amplitude 1 (0.4.0) | 6.5 | 67 | 1.00 · 0.43 · 1.44 |
+| keyed, amplitude 1 | 5.8 | 106 | 1.00 · 0.43 · 1.44 |
+| shaped, amplitude 1 | 5.8 | 116 | 0.96 · 0.42 · 1.36 |
+| shaped, amplitude 0.8 (0.5) | 5.8 | 103 | 0.83 · 0.37 · 1.13 |
+| shaped, amplitude 0.7 | 5.8 | 85 | 0.76 · 0.35 · 1.02 |
+| shaped, amplitude 0.6 | 5.8 | 63 | 0.70 · 0.32 · 0.92 |
+
+Shaped at 0.8 finds what the keyed pattern found at 1. `thumbnail` scales it further (0 leaves
+the part out).
+
+The whole suite, 29 pictures by 29 changes; the last column is 0.5 by set:
+
+| change to the copy | 0.3.1 | 0.4.0 | 0.5 | 0.5 by set |
+| --- | --- | --- | --- | --- |
+| unchanged | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 75 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| jpeg 50 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| webp 60 | 26/29 | 27/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| half size, jpeg 80 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| quarter cut out | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| thumbnail 512 jpeg 80 | 2/29 | 27/29 | 28/29 | 5/5 · 12/12 · 11/12 |
+| thumbnail 400 jpeg 80 | 1/29 | 15/29 | 21/29 | 5/5 · 6/12 · 10/12 |
+| thumbnail 400 webp 75 | 0/29 | 8/29 | 13/29 | 2/5 · 1/12 · 10/12 |
+| thumbnail 320 jpeg 80 | 0/29 | 8/29 | 16/29 | 4/5 · 2/12 · 10/12 |
+| thumbnail 256 jpeg 80 | 0/29 | 7/29 | 10/29 | 3/5 · 1/12 · 6/12 |
+| thumbnail 256 png | 3/29 | 20/29 | 24/29 | 5/5 · 12/12 · 7/12 |
+| square cut from the middle, 400 px, jpeg 80 | 11/29 | 26/29 | 27/29 | 5/5 · 12/12 · 10/12 |
+| stretched 1.3 wide, jpeg 85 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| stretched to 0.75 wide, half size, jpeg 80 | 13/29 | 21/29 | 24/29 | 5/5 · 11/12 · 8/12 |
+| half cut out, then half size, jpeg 80 | 26/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.83, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, jpeg 80 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.66, webp 82 | 18/29 | 23/29 | 25/29 | 3/5 · 10/12 · 12/12 |
+| in a page 0.66 as a canvas draws it, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.5, png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.41, jpeg 85 | 23/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 0.83, partly off screen | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| in a page 1.25 (zoomed), png | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| turned 7°, 0.7, jpeg 75 | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| mirrored, turned 33° | 29/29 | 29/29 | 29/29 | 5/5 · 12/12 · 12/12 |
+| ten pen strokes, 70 % crop, mirrored | 14/29 | 13/29 | 13/29 | 4/5 · 2/12 · 7/12 |
+| all | 601/841 | 717/841 | 752/841 | |
+
+A second key, same pictures (the columns say which version marked the picture; all read by 0.5):
+
+| change to the copy | 0.3.1 | 0.4.0 | 0.5 | fingerprint within 40 bits |
+| --- | --- | --- | --- | --- |
+| unchanged | 29/29 | 29/29 | 29/29 | 29/29 |
+| jpeg 50 | 29/29 | 29/29 | 29/29 | 29/29 |
+| half size, jpeg 80 | 29/29 | 29/29 | 29/29 | 29/29 |
+| quarter cut out | 29/29 | 29/29 | 29/29 | 0/29 |
+| 0.66 resize, cut, png | 29/29 | 29/29 | 29/29 | 0/29 |
+| thumbnail 512 jpeg 80 | 4/29 | 29/29 | 29/29 | 29/29 |
+| thumbnail 400 jpeg 80 | 2/29 | 25/29 | 25/29 | 29/29 |
+| thumbnail 320 jpeg 80 | 0/29 | 20/29 | 19/29 | 29/29 |
+| thumbnail 256 jpeg 80 | 0/29 | 16/29 | 15/29 | 29/29 |
+| thumbnail 160 jpeg 75 | 0/29 | 0/29 | 0/29 | 29/29 |
+
+What it does to the picture, medians per set (PSNR · mean S-CIELAB difference · its 99th
+percentile on flat ground):
+
+| set | 0.3.1 | 0.4.0 | 0.5 |
+| --- | --- | --- | --- |
+| samples | 46.1 dB · 0.41 · 0.52 | 39.0 dB · 1.00 · 0.62 | 40.6 dB · 0.81 · 0.58 |
+| flat | 46.8 dB · 0.25 · 0.47 | 40.9 dB · 0.47 · 0.61 | 42.1 dB · 0.41 · 0.56 |
+| soft | 46.3 dB · 0.55 · 1.02 | 39.8 dB · 1.39 · 1.94 | 41.1 dB · 1.15 · 1.62 |
+
+Unmarked pictures with the 0.5 detector, as they are and inside a page: 2,168 scores, none
+found, highest 6.33, 99 % under 5.89.
+
+**The two long loops of the embedder run in a compiled kernel** (`native/kernel.c`, WebAssembly
+with SIMD, 17 kB inside the package). The script is still there: it is the reference the kernel is
+held to, byte for byte (a test compares them on five sizes), and it runs where WebAssembly cannot.
+Marking a 1248×832 picture, one core of a desktop machine, milliseconds; the first calls in a
+fresh process, then the level it settles at:
+
+| | first calls | settled |
+| --- | --- | --- |
+| 0.3.1, Bun 1.4 | 51, 40, 24, 23 | 21 to 24 |
+| 0.4.0, Bun 1.4 | 91, 59, 90, 64 | 25 to 30 |
+| 0.5 kernel, Bun 1.4 | 41, 14, 14, 14 | 14 to 15 |
+| 0.5 kernel, Node 26 | 39, 15, 15, 15 | 14 to 16 |
+| 0.5 script alone, Bun 1.4 | 112, 74, 101, 62 | 31 to 38 |
+
+A process that marks a few pictures and goes away lives in the first column. Of the settled
+14 ms: the amplitude maps 4 to 5, the pass over the pixels 6 to 7, working out the small copy 1,
+shaping the pattern 0.7, copying in and out 0.8.
+
 ## Picture mark: the part for thumbnails (apertaluce 0.4, 2026-12-01)
 
 A copy reduced to a third and less keeps only the lowest rings of the tile (wavelengths of 20

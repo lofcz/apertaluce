@@ -1,5 +1,6 @@
 export {
   ALIGNED_CUT,
+  FRAME_CUT,
   derivePixelKey,
   detectPixelMark,
   embedPixelMark,

@@ -12,6 +12,8 @@ import {
   createAudioMarker,
   type RgbaImage,
 } from "../src/index.ts";
+import { __internals } from "../src/image/mark.ts";
+import { pixelKernel } from "../src/image/kernel.ts";
 
 let seed = 99;
 const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
@@ -183,6 +185,25 @@ test("a thumbnail a third the size is found; the part for thumbnails can be left
   const full = embedPixelMark(drawing(1024, 768), key);
   assert(detectPixelMark(plain, key).detected);
   assert(quiet.psnr > full.psnr + 1, `${quiet.psnr.toFixed(1)} dB without it, ${full.psnr.toFixed(1)} dB with it`);
+});
+
+test("the compiled kernel and the script write the very same pixels", async () => {
+  const key = await derivePixelKey("test-key-0123456789abcdef");
+  assert(pixelKernel(), "this runtime compiles the kernel");
+  // Sizes with whole and broken tile periods, cells cut by the border, cells of one, two and three pixels.
+  for (const [width, height, make] of [[1024, 768, drawing], [1023, 771, picture], [640, 480, picture], [401, 333, drawing], [1601, 1530, picture]] as const) {
+    const inScript = make(width, height);
+    // A few transparent pixels, which are left alone.
+    for (let i = 3; i < inScript.data.length; i += 4 * 97) inScript.data[i] = 0;
+    const inKernel: RgbaImage = { data: inScript.data.slice(), width, height };
+    const a = __internals.embedInScript(inScript, key, {});
+    const b = __internals.embedInKernel(inKernel, key, {});
+    assert(b, "the kernel ran");
+    assert.equal(b.psnr, a.psnr, `${width}×${height}: the same change`);
+    let differ = 0;
+    for (let i = 0; i < inScript.data.length; i++) if (inScript.data[i] !== inKernel.data[i]) differ++;
+    assert.equal(differ, 0, `${width}×${height}: bytes that differ`);
+  }
 });
 
 test("frames with the overlay are found as one video; plain frames are not", async () => {
