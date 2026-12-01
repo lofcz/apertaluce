@@ -7,6 +7,8 @@
   <a href="package.json"><img src="https://img.shields.io/badge/dependencies-0-111111?style=flat-square" alt="0 dependencies" /></a>
 </p>
 
+**[Try it in your browser](https://lofcz.github.io/apertaluce/)**: mark a picture, lay the marked copy over the original, and read the mark back from copies your browser re-saves, reduces, cuts and turns.
+
 ---
 
 ```
@@ -131,6 +133,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 ```bash
 npm run tsc && npm test
 npm run build:kernel                                   # after a change to native/kernel.c; needs clang with wasm32 and wasm-ld
+npm run build:demo                                     # the demo page, into site/ (serve that folder to look at it)
 node bench/audio.ts --dir <folder of audio or video>   # needs ffmpeg
 node bench/video.ts --dir <folder of videos>
 ```

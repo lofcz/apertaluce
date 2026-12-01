@@ -31,6 +31,7 @@
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.build.json",
     "build:kernel": "node scripts/build-kernel.mjs",
+    "build:demo": "npm run build && node scripts/build-demo.mjs",
     "tsc": "tsc -p . --noEmit",
     "test": "node --test \"test/**/*.test.ts\"",
     "prepublishOnly": "npm run build",

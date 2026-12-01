@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>apertaluce: look for the mark</title>
+<meta name="description" content="apertaluce hides a keyed mark in a picture. This page marks one in your browser, shows the original and the marked copy over each other, and reads the mark back after the copy is re-saved, reduced, cut and turned.">
+<meta name="color-scheme" content="light">
+<meta property="og:title" content="apertaluce: look for the mark">
+<meta property="og:description" content="Mark a picture in your browser, lay the marked copy over the original, and read the mark back after the copy is re-saved, reduced, cut and turned.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <a class="wordmark" href="https://github.com/lofcz/apertaluce">apertaluce</a>
+  <p class="says">A library that hides a keyed mark in a picture. This page marks one in your browser, with the library as it is today, and lets you look for what changed.</p>
+  <nav aria-label="Elsewhere">
+    <a href="https://github.com/lofcz/apertaluce">Source</a>
+    <a href="https://www.npmjs.com/package/apertaluce">npm</a>
+    <a href="https://github.com/lofcz/apertaluce/blob/main/docs/MEASURED.md">What was measured</a>
+  </nav>
+</header>
+
+<main>
+  <div class="booth">
+    <div class="well" id="well">
+      <div class="sheet" id="sheet">
+        <canvas id="original" role="img" aria-label="The original picture"></canvas>
+        <canvas id="marked" role="img" aria-label="The marked copy"></canvas>
+        <canvas id="difference" role="img" aria-label="The difference between the two, amplified"></canvas>
+        <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+        <div class="divider" id="divider"><span class="left">original</span><span class="right">marked</span></div>
+      </div>
+      <p class="busy" id="busy" role="status">Marking the picture</p>
+    </div>
+    <p class="caption" id="caption"></p>
+    <section class="strip" aria-labelledby="strip-title">
+      <p class="strip-says"><strong id="strip-title">Does it still read?</strong> Your browser has just re-saved, reduced, cut and turned the marked copy; the library reads each one. The thumbnail is not expected to read: the mark leaves lines and edges alone, and at that size little else is left.</p>
+      <ul class="copies" id="copies" aria-live="polite"></ul>
+    </section>
+  </div>
+
+  <aside class="desk" aria-label="Controls and readings">
+    <section>
+      <h2>Picture</h2>
+      <div class="thumbs" id="thumbs"></div>
+      <input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <p>The five samples were made by an image model. You can also drop a picture of your own onto the page; it stays in your browser.</p>
+    </section>
+
+    <section>
+      <h2>Look at it</h2>
+      <div class="choice" id="modes" role="group" aria-label="View">
+        <button data-mode="onion">Onion</button><button data-mode="swipe">Swipe</button><button data-mode="difference">Difference</button>
+      </div>
+      <div class="row"><label for="slider" id="sliderLabel"></label><output id="sliderOut" for="slider"></output></div>
+      <input type="range" id="slider">
+      <p id="hint"></p>
+      <div class="row">
+        <span>Size</span>
+        <div class="choice" id="zooms" role="group" aria-label="Size">
+          <button data-zoom="fit">Fit</button><button data-zoom="1">1:1</button><button data-zoom="2">2×</button><button data-zoom="4">4×</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>What the mark changed</h2>
+      <dl class="figures">
+        <dt>Pixels that differ</dt><dd id="changed"></dd>
+        <dt>Largest change, of 255 levels</dt><dd id="worst"></dd>
+        <dt>PSNR</dt><dd id="psnr"></dd>
+        <dt>Time to mark, in this browser</dt><dd id="took"></dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>The key</h2>
+      <label for="key">The picture is marked with it, and read with it. Change it and the picture is marked again.</label>
+      <input class="key" id="key" type="text" spellcheck="false" autocomplete="off" value="a key that only this page holds">
+      <p class="lead">What must stay silent</p>
+      <ul class="checks" id="silent-checks" aria-live="polite"></ul>
+    </section>
+
+    <p class="install"><code>npm install apertaluce</code><br>This page runs the library as built from commit <a href="https://github.com/lofcz/apertaluce/commit/__COMMIT__">__SHORT__</a>, package version __VERSION__.</p>
+  </aside>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
