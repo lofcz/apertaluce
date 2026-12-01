@@ -1,3 +1,4 @@
+# Runs on demand: gh workflow run release.yml -f release_type=patch|minor|major
 name: Release and Publish to npm
 
 on:
