@@ -112,7 +112,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01:
 
 | Mark             | Hosts             | Held                                                           | Unmarked |
 | ---------------- | ----------------- | -------------------------------------------------------------- | -------- |
-| Picture          | 29 pictures       | JPEG 50, half size, crop, turn, mirror, screen capture to 0.5  | 0/2,174  |
+| Picture          | 29 pictures       | JPEG 50, half size, crop, turn, mirror, screen capture to 0.4  | 0/2,168  |
 | Video            | 10 clips          | CRF 38, 240p, HEVC, VP9, quarter crop, screen recording        | 0/30     |
 | Sound, sequence  | 4 speech pieces   | MP3 32, Opus 12, telephone band, 1 s excerpt, noise at 10 dB   | 0/12     |
 | Sound, balance   | 3 speech pieces   | 10% faster with pitch kept, 5% faster                          | 0/9      |

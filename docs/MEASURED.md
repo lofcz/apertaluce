@@ -61,9 +61,19 @@ ground), 0.3.1 then 0.4:
 | flat | 46.8 dB · 0.25 · 0.47 | 40.9 dB · 0.47 · 0.61 |
 | soft | 46.3 dB · 0.55 · 1.02 | 39.8 dB · 1.39 · 1.94 |
 
-The measure has no model of an edge or of busy ground hiding a change, and that is where all of
-the added change sits; flat ground reads as before. Nobody but the author has looked at 0.4
-pictures yet.
+The measure has no model of an edge or of busy ground hiding a change, and that is where the
+added change sits. Flat ground reads a little higher than before in the samples and the flat
+set, and about twice as high in the soft set, whose "flat" ground is soft shading next to busy
+areas. Nobody but the author has looked at 0.4 pictures yet.
+
+A second run with another key (same pictures): thumbnails of 512, 400, 320, 256 and 160 px found
+by the mark in 28/29, 22/29, 6/29, 5/29 and 0/29; medians of the score at 320 px 6.5, at the cut, so
+which side a picture falls on changes with the key. The fingerprint of the marked picture was
+within its cut of 40 bits for every one of those thumbnails (29/29 at each size, worst 28 bits at
+160 px) and for none of the cut-out pieces.
+
+Pictures marked by 0.3.1 are read by 0.4: unchanged, JPEG 50, half size as JPEG 80, a quarter
+cut out, and reduced to 0.66 then cut, 29/29 each.
 
 Unmarked pictures with the 0.4 detector: search 2,168 scores, none found, highest 6.33, fit
 2.0e-6 for 7.5; aligned test 1,610 scores, highest 4.86, fit 2.9e-6 for 6.5 and 1.6e-5
