@@ -1,0 +1,14 @@
+{
+  "name": "apertaluce-demo-editor",
+  "private": true,
+  "type": "module",
+  "description": "The editor the demo page opens a copy in: koda-editor, put into one file by scripts/build-demo.mjs.",
+  "dependencies": {
+    "koda-editor": "2.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

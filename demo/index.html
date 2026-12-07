@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>apertaluce: look for the mark</title>
-<meta name="description" content="apertaluce hides a keyed mark in a picture. This page marks one in your browser, shows the original and the marked copy over each other, and reads the mark back after the copy is re-saved, reduced, cut and turned.">
+<title>apertaluce: mark pictures, change them, look for the mark</title>
+<meta name="description" content="apertaluce hides a keyed mark in a picture. This page marks your pictures in your browser, lets you download the marked copies or draw on them, cut them and re-save them, and looks for the mark in any picture you drop on it.">
 <meta name="color-scheme" content="light">
-<meta property="og:title" content="apertaluce: look for the mark">
-<meta property="og:description" content="Mark a picture in your browser, lay the marked copy over the original, and read the mark back after the copy is re-saved, reduced, cut and turned.">
+<meta property="og:title" content="apertaluce: mark pictures, change them, look for the mark">
+<meta property="og:description" content="Mark pictures in your browser, download the marked copies, draw on them, cut them and re-save them, and look for the mark in any picture.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
@@ -15,7 +15,7 @@
 <body>
 <header class="bar">
   <a class="wordmark" href="https://github.com/lofcz/apertaluce">apertaluce</a>
-  <p class="says">A library that hides a keyed mark in a picture. This page marks one in your browser, with the library as it is today, and lets you look for what changed.</p>
+  <p class="says">A library that hides a keyed mark in a picture. This page marks pictures in your browser, lets you change and download the marked copies, and looks for the mark in any picture you give it.</p>
   <nav aria-label="Elsewhere">
     <a href="https://github.com/lofcz/apertaluce">Source</a>
     <a href="https://www.npmjs.com/package/apertaluce">npm</a>
@@ -23,34 +23,64 @@
   </nav>
 </header>
 
-<main>
+<main id="main" data-tab="mark">
   <div class="booth">
-    <div class="well" id="well">
-      <div class="sheet" id="sheet">
-        <canvas id="original" role="img" aria-label="The original picture"></canvas>
-        <canvas id="marked" role="img" aria-label="The marked copy"></canvas>
-        <canvas id="difference" role="img" aria-label="The difference between the two, amplified"></canvas>
-        <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
-        <div class="divider" id="divider"><span class="left">original</span><span class="right">marked</span></div>
-      </div>
-      <p class="busy" id="busy" role="status">Marking the picture</p>
+    <div class="tabs" role="tablist" aria-label="What to do with pictures">
+      <button role="tab" id="tab-mark" data-tab="mark" aria-controls="panel-mark" aria-selected="true">Mark <span class="count" id="count-mark"></span></button>
+      <button role="tab" id="tab-check" data-tab="check" aria-controls="panel-check" aria-selected="false">Check <span class="count" id="count-check"></span></button>
+      <p class="tabs-says" id="tabs-says"></p>
     </div>
-    <p class="caption" id="caption"></p>
-    <section class="strip" aria-labelledby="strip-title">
-      <p class="strip-says"><strong id="strip-title">Does it still read?</strong> Your browser has just re-saved, reduced, cut and turned the marked copy; the library reads each one. The thumbnail is not expected to read: the mark leaves lines and edges alone, and at that size little else is left.</p>
-      <ul class="copies" id="copies" aria-live="polite"></ul>
-    </section>
+
+    <div class="panel" id="panel-mark" role="tabpanel" aria-labelledby="tab-mark">
+      <div class="well" id="well">
+        <div class="sheet" id="sheet">
+          <canvas id="original" role="img" aria-label="The original picture"></canvas>
+          <canvas id="marked" role="img" aria-label="The marked copy"></canvas>
+          <canvas id="difference" role="img" aria-label="The difference between the two, amplified"></canvas>
+          <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+          <div class="divider" id="divider"><span class="left">original</span><span class="right">marked</span></div>
+        </div>
+        <p class="busy" id="busy" role="status">Marking the picture</p>
+      </div>
+      <div class="under">
+        <p class="caption" id="caption"></p>
+        <div class="acts">
+          <button class="act" id="change" disabled>Change it yourself</button>
+          <button class="act is-main" id="download" disabled>Download the marked copy</button>
+        </div>
+      </div>
+      <section class="strip" aria-labelledby="strip-title">
+        <p class="strip-says"><strong id="strip-title">Does it still read?</strong> Your browser has re-saved, reduced, cut and turned the marked copy, and the library reads each one. Open any of them in the editor to draw on it, cut it or re-save it, and the result joins the row.</p>
+        <ul class="copies" id="copies" aria-live="polite"></ul>
+      </section>
+    </div>
+
+    <div class="panel" id="panel-check" role="tabpanel" aria-labelledby="tab-check" hidden>
+      <div class="well check-well" id="check-well">
+        <button class="zone" id="zone-check" type="button">
+          <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+          <svg class="reg" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="10"/><path d="M22 1v42M1 22h42"/></svg>
+          <strong class="zone-title">Drop pictures here to check them</strong>
+          <span class="zone-says">Or choose files, or paste. Any number at once: PNG, JPEG, WebP. They stay in your browser.</span>
+        </button>
+        <p class="check-sum" id="check-sum" role="status" hidden></p>
+        <ul class="cards" id="cards" aria-live="polite"></ul>
+      </div>
+    </div>
   </div>
 
   <aside class="desk" aria-label="Controls and readings">
-    <section>
-      <h2>Picture</h2>
+    <section data-for="mark">
+      <h2>Pictures</h2>
       <div class="thumbs" id="thumbs"></div>
-      <input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
-      <p>The five samples were made by an image model. You can also drop a picture of your own onto the page; it stays in your browser.</p>
+      <div class="tray-acts">
+        <button class="link" id="download-all" hidden></button>
+        <button class="link" id="remove-own" hidden>Remove yours</button>
+      </div>
+      <p>The five samples were made by an image model. Add any number of your own: each is marked here, in your browser, and goes nowhere.</p>
     </section>
 
-    <section>
+    <section data-for="mark">
       <h2>Look at it</h2>
       <div class="choice" id="modes" role="group" aria-label="View">
         <button data-mode="onion">Onion</button><button data-mode="swipe">Swipe</button><button data-mode="difference">Difference</button>
@@ -66,7 +96,7 @@
       </div>
     </section>
 
-    <section>
+    <section data-for="mark">
       <h2>What the mark changed</h2>
       <dl class="figures">
         <dt>Pixels that differ</dt><dd id="changed"></dd>
@@ -76,17 +106,63 @@
       </dl>
     </section>
 
-    <section>
-      <h2>The key</h2>
-      <label for="key">The picture is marked with it, and read with it. Change it and the picture is marked again.</label>
-      <input class="key" id="key" type="text" spellcheck="false" autocomplete="off" value="a key that only this page holds">
-      <p class="lead">What must stay silent</p>
-      <ul class="checks" id="silent-checks" aria-live="polite"></ul>
+    <section data-for="check">
+      <h2>What the words mean</h2>
+      <dl class="words">
+        <dt>Found</dt><dd>The mark of the key below is in the picture.</dd>
+        <dt>Bound</dt><dd>The mark also fits this picture's own light: it is the picture that was marked, not another one carrying a copied mark.</dd>
+        <dt>Not found</dt><dd>The picture was not marked with this key, or was changed past what the mark survives. Saying so takes longest: every layer and size is tried first.</dd>
+      </dl>
+      <p class="lead">The three layers</p>
+      <dl class="words">
+        <dt>Light</dt><dd>The brightness of 256 cells across the frame. It binds, and reads small and re-saved copies.</dd>
+        <dt>Cuts</dt><dd>The same on a fixed grid, for a piece cut out of the picture. Read only when the other two fail.</dd>
+        <dt>Tile</dt><dd>A fine grain, repeated. It reads screenshots and odd crops while the grain lasts.</dd>
+      </dl>
+      <p>Each line shows the layer's score and, at the tick, the score it needs.</p>
     </section>
 
-    <p class="install"><code>npm install apertaluce</code><br>This page runs the library as built from commit <a href="https://github.com/lofcz/apertaluce/commit/__COMMIT__">__SHORT__</a>, package version __VERSION__.</p>
+    <section>
+      <h2>The key</h2>
+      <label for="key">Pictures are marked with it, and read with it. Change it and everything is marked and read again.</label>
+      <input class="key" id="key" type="text" spellcheck="false" autocomplete="off" value="a key that only this page holds">
+      <p class="lead" data-for="mark">What must stay silent</p>
+      <ul class="checks" id="silent-checks" aria-live="polite" data-for="mark"></ul>
+    </section>
+
+    <p class="install"><code>npm install apertaluce</code><br>This page runs the library as built from commit <a href="https://github.com/lofcz/apertaluce/commit/__COMMIT__">__SHORT__</a>, package version __VERSION__. The editor is <a href="https://github.com/lofcz/koda">koda</a>.</p>
   </aside>
 </main>
+
+<input type="file" id="file-mark" accept="image/png,image/jpeg,image/webp" multiple hidden>
+<input type="file" id="file-check" accept="image/png,image/jpeg,image/webp" multiple hidden>
+
+<!-- While files are carried over the page: two sheets to put them on. -->
+<div class="drop" id="drop" hidden aria-hidden="true">
+  <div class="zone drop-sheet" data-to="mark">
+    <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+    <svg class="reg" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="10"/><path d="M22 1v42M1 22h42"/></svg>
+    <strong class="drop-title">Mark</strong>
+    <span class="zone-says" data-says="Hide the key's mark in"></span>
+  </div>
+  <div class="zone drop-sheet" data-to="check">
+    <i class="crop tl"></i><i class="crop tr"></i><i class="crop bl"></i><i class="crop br"></i>
+    <svg class="reg" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="10"/><path d="M22 1v42M1 22h42"/></svg>
+    <strong class="drop-title">Check</strong>
+    <span class="zone-says" data-says="Look for the key's mark in"></span>
+  </div>
+</div>
+
+<!-- The editor a copy is changed in. -->
+<dialog class="editor" id="editor" aria-labelledby="editor-title">
+  <header class="editor-bar">
+    <h2 id="editor-title">Change the copy</h2>
+    <p id="editor-says">Draw on it, cut it, turn it, blur it; the arrow in the toolbar sets the format it is saved in. When you save, the page reads the mark from what is left.</p>
+    <button class="act" id="editor-close" type="button">Close</button>
+  </header>
+  <div class="editor-host" id="editor-host"></div>
+</dialog>
+
 <script type="module" src="app.js"></script>
 </body>
 </html>

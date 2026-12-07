@@ -7,7 +7,7 @@
   <a href="package.json"><img src="https://img.shields.io/badge/dependencies-0-111111?style=flat-square" alt="0 dependencies" /></a>
 </p>
 
-**[Try it in your browser](https://lofcz.github.io/apertaluce/)**: mark a picture, lay the marked copy over the original, and read the mark back from copies your browser re-saves, reduces, cuts and turns.
+**[Try it in your browser](https://lofcz.github.io/apertaluce/)**: mark any number of pictures, lay a marked copy over its original, download it, draw on it and cut it in an editor, and have any picture checked for the mark.
 
 ---
 
@@ -155,7 +155,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01 a
 ```bash
 npm run tsc && npm test
 npm run build:kernel                                   # after a change to native/kernel.c; needs clang with wasm32 and wasm-ld
-npm run build:demo                                     # the demo page, into site/ (serve that folder to look at it)
+npm run build:demo                                     # the demo page, into site/ (serve that folder to look at it); its editor's packages are demo/editor's own
 node bench/picture.ts                                  # the pictures of the demo, or --dir <folder>; needs ffmpeg and ImageMagick
 node bench/audio.ts --dir <folder of audio or video>   # needs ffmpeg
 node bench/video.ts --dir <folder of videos>
