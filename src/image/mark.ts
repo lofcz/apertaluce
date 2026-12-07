@@ -18,8 +18,11 @@
  * This is the long-established tiled spread-spectrum design with a Fourier
  * synchronisation signal; nothing in it is learned.
  *
- * The tile is derived from a secret key, so reading or forging the mark needs
- * the key; the mark carries one bit (ours / not ours) per key.
+ * The tile is derived from a secret key: making the mark and reading it need the key. Copying
+ * it does not. Every picture of a key carries the same tile, so it can be taken from marked
+ * pictures and laid on another, where the detector finds it as it finds the key's own mark;
+ * ./record.ts ties a found mark to the picture it was put in. The mark carries one bit
+ * (ours / not ours) per key.
  */
 import { fft2d, toComplex } from "../fft.ts";
 import { pixelKernel } from "./kernel.ts";
@@ -30,11 +33,18 @@ export interface RgbaImage {
   height: number;
 }
 
-/** Bump when the tile layout changes; old keys keep detecting old pictures. */
+/**
+ * The tile layout {@link derivePixelKey} gives unless told otherwise. A key of one scheme does
+ * not read pictures of another. Scheme 4 (see `SYNC_PEAKS`) is there to be asked for; the
+ * detector's cuts were measured on scheme 3 and have not been measured again for it.
+ */
 export const PIXEL_MARK_SCHEME = 3;
+export type PixelMarkScheme = 3 | 4;
 
 /** Canonical tile resolution (cells per side). */
 const TILE = 128;
+/** The same, for those who place the tile: an offset is counted in these cells. */
+export const TILE_CELLS = TILE;
 /** Tiles across the picture's shorter side at embed time. */
 export const TILES_PER_SHORT_SIDE = 4;
 /**
@@ -49,14 +59,24 @@ const BAND_HI = 48;
 
 /**
  * Synchronisation peaks: plain sinusoids in the tile, sharp points in a copy's spectrum that
- * turn and scale with it. Each part of the mark has its own eight. Those of the coarse part
+ * turn and scale with it. Each part of the mark has its own. Those of the coarse part
  * survive a reduction to a third; they hold two thirds of that part's energy
- * (`COARSE_SYNC` each, next to unit-variance noise), because a faint pattern is found by its
- * peaks or not at all. Those of the fine part (`FINE_SYNC` each) sit at the grain of texture
- * and are as strong as the texture lets the fine part be: a copy that is not much reduced is
- * found by them even when the picture is texture all over.
+ * (`COARSE_SYNC` each when there are eight, next to unit-variance noise), because a faint
+ * pattern is found by its peaks or not at all. Those of the fine part (`FINE_SYNC` each of
+ * eight) sit at the grain of texture and are as strong as the texture lets the fine part be:
+ * a copy that is not much reduced is found by them even when the picture is texture all over.
+ *
+ * How many there are is the scheme's. Scheme 3 has eight to a part: eight waves in eight
+ * directions add up to a regular lattice, which is what the difference to the original shows
+ * on flat colour. Scheme 4 spreads the same energy over sixteen, each half as strong: sixteen
+ * waves add up to grain. Measured on the five sample pictures (docs/MEASURED.md,
+ * bench/picture.ts): found in 112 of 135 copies against 109, in 74 of 75 turned copies
+ * against 74; unmarked pictures score higher under it (600 scores each: 99 % under 5.98
+ * against 5.81, the highest 6.35 against 5.98), which is why it is not the default.
  */
-const SYNC_PEAKS = 8;
+const SYNC_PEAKS: Record<PixelMarkScheme, number> = { 3: 8, 4: 16 };
+/** The count the amplitudes below and the constellation's score are stated for. */
+const SYNC_PEAKS_BASE = 8;
 const COARSE_SYNC = 0.5;
 const FINE_SYNC = 0.225;
 const FINE_SYNC_RADIUS_MIN = 30;
@@ -75,8 +95,11 @@ export interface PixelKey {
   /** The coarse and the fine part, each of unit variance (the embedder scales them separately). */
   coarse: Float32Array;
   fine: Float32Array;
-  /** Tile frequencies (cycles per tile) of the synchronisation peaks: the coarse part's eight, then the fine part's. */
+  /** Tile frequencies (cycles per tile) of the synchronisation peaks: the coarse part's, then the fine part's. */
   sync: Array<[number, number]>;
+  /** How many of `sync` are the coarse part's. */
+  coarseSync: number;
+  scheme: PixelMarkScheme;
   /** conj(FFT(tile)) restricted to the band, per fold size. */
   spectra: Map<number, Float64Array>;
   id: string;
@@ -103,10 +126,16 @@ function bandWeight(radius: number, lo: number, hi: number): number {
   return rise * fall;
 }
 
-/** Derives the tile of a key. `secret` is any byte string with at least 128 bits of entropy. */
-export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Promise<PixelKey> {
+/**
+ * Derives the tile of a key. `secret` is any byte string with at least 128 bits of entropy.
+ * `scheme` is for pictures marked before the scheme changed: the same secret gives each scheme
+ * a tile of its own.
+ */
+export async function derivePixelKey(secret: Uint8Array | string, id = "k1", scheme: PixelMarkScheme = PIXEL_MARK_SCHEME): Promise<PixelKey> {
+  const peaks = SYNC_PEAKS[scheme];
+  if (!peaks) throw new Error(`pixel mark scheme ${String(scheme)} is not one of ${Object.keys(SYNC_PEAKS).join(", ")}`);
   const bytes = typeof secret === "string" ? new TextEncoder().encode(secret) : secret;
-  const label = new TextEncoder().encode(`pixel-mark/${PIXEL_MARK_SCHEME}/`);
+  const label = new TextEncoder().encode(`pixel-mark/${scheme}/`);
   const input = new Uint8Array(label.length + bytes.length);
   input.set(label);
   input.set(bytes, label.length);
@@ -156,13 +185,15 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
   // fit the constellation, and its mirror image fits only a mirrored picture.
   const constellation = (radiusMin: number, radiusMax: number): Array<[number, number]> => {
     const points: Array<[number, number]> = [];
-    for (let i = 0; i < SYNC_PEAKS; i++) {
+    // Radii nearer than this are taken for the same; the more points, the less room between them.
+    const apart = (0.35 * SYNC_PEAKS_BASE) / peaks;
+    for (let i = 0; i < peaks; i++) {
       for (let attempt = 0; attempt < 50; attempt++) {
-        const angle = ((i + 0.15 + 0.7 * random()) * Math.PI) / SYNC_PEAKS;
-        const radius = radiusMin + ((i * 5) % SYNC_PEAKS + random()) * ((radiusMax - radiusMin) / SYNC_PEAKS);
+        const angle = ((i + 0.15 + 0.7 * random()) * Math.PI) / peaks;
+        const radius = radiusMin + ((i * 5) % peaks + random()) * ((radiusMax - radiusMin) / peaks);
         const u = Math.round(radius * Math.cos(angle));
         const v = Math.round(radius * Math.sin(angle));
-        if (points.some(([pu, pv]) => (pu === u && pv === v) || (pu === -u && pv === -v) || Math.abs(Math.hypot(pu, pv) - Math.hypot(u, v)) < 0.35)) continue;
+        if (points.some(([pu, pv]) => (pu === u && pv === v) || (pu === -u && pv === -v) || Math.abs(Math.hypot(pu, pv) - Math.hypot(u, v)) < apart)) continue;
         points.push([u, v]);
         break;
       }
@@ -179,14 +210,16 @@ export async function derivePixelKey(secret: Uint8Array | string, id = "k1"): Pr
   };
   const coarseSync = constellation(SYNC_RADIUS_MIN, SYNC_RADIUS_MAX);
   const fineSync = constellation(FINE_SYNC_RADIUS_MIN, FINE_SYNC_RADIUS_MAX);
-  addPeaks(coarse, coarseSync, COARSE_SYNC);
-  addPeaks(fine, fineSync, FINE_SYNC);
+  // The same energy whatever the count.
+  const each = Math.sqrt(SYNC_PEAKS_BASE / peaks);
+  addPeaks(coarse, coarseSync, COARSE_SYNC * each);
+  addPeaks(fine, fineSync, FINE_SYNC * each);
   const sync = [...coarseSync, ...fineSync];
   unit(coarse);
   unit(fine);
   const tile = new Float32Array(TILE * TILE);
   for (let i = 0; i < tile.length; i++) tile[i] = coarse[i]! + fine[i]!;
-  return { tile, coarse, fine, sync, spectra: new Map(), id };
+  return { tile, coarse, fine, sync, coarseSync: coarseSync.length, scheme, spectra: new Map(), id };
 }
 
 /** conj(FFT) of the key tile sampled on an `n`×`n` fold grid, limited to frequencies up to `maxRadius`. */
@@ -259,6 +292,8 @@ function boxBlur(src: Float32Array, width: number, height: number, radius: numbe
 export interface EmbedOptions {
   /** Multiplies the amplitude; 1 is the tuned default. */
   strength?: number;
+  /** Where the tile grid starts against the picture's corner, in tile cells along x and y (cyclic, 0 to 128). */
+  offset?: [number, number];
 }
 
 /**
@@ -564,17 +599,18 @@ function embedInKernel(image: RgbaImage, key: PixelKey, options: EmbedOptions): 
   tiles.set(key.coarse, 0);
   tiles.set(key.fine, TILE * TILE);
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
+  const [ox, oy] = options.offset ?? [0, 0];
   const x0 = new Int32Array(buffer, pX0, span);
   const xw = new Float32Array(buffer, pXw, span);
   for (let x = 0; x < span; x++) {
-    const pos = tilePosition(x, span, width, cellsPerPixel);
+    const pos = (tilePosition(x, span, width, cellsPerPixel) + ox) % TILE;
     x0[x] = Math.floor(pos);
     xw[x] = pos - x0[x]!;
   }
   const y0 = new Int32Array(buffer, pY0, height);
   const wy = new Float64Array(buffer, pWy, height);
   for (let y = 0; y < height; y++) {
-    const pos = (y * cellsPerPixel) % TILE;
+    const pos = (y * cellsPerPixel + oy) % TILE;
     y0[y] = Math.floor(pos);
     wy[y] = pos - y0[y]!;
   }
@@ -598,12 +634,13 @@ function embedInScript(image: RgbaImage, key: PixelKey, options: EmbedOptions = 
   // Tile phase per column / row: the period is short / TILES_PER_SHORT_SIDE pixels.
   const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
   const span = tileSpan(short, width);
+  const [ox, oy] = options.offset ?? [0, 0];
   const x0 = new Int32Array(width);
   const xw = new Float32Array(width);
   // The amplitude cell of each column.
   const cellOf = new Int32Array(width);
   for (let x = 0; x < width; x++) {
-    const pos = tilePosition(x, span, width, cellsPerPixel);
+    const pos = (tilePosition(x, span, width, cellsPerPixel) + ox) % TILE;
     x0[x] = Math.floor(pos);
     xw[x] = pos - x0[x]!;
     cellOf[x] = Math.floor(x / factor);
@@ -615,7 +652,7 @@ function embedInScript(image: RgbaImage, key: PixelKey, options: EmbedOptions = 
   // The dither: one draw per pixel, the same for every run on the same picture.
   let seed = (width * 73856093) ^ (height * 19349663);
   for (let py = 0; py < height; py++) {
-    const pos = (py * cellsPerPixel) % TILE;
+    const pos = (py * cellsPerPixel + oy) % TILE;
     const y0 = Math.floor(pos);
     const wy = pos - y0;
     const rowA = y0 * TILE;
@@ -975,7 +1012,7 @@ function foldScratch(width: number): FoldScratch {
  * correlation at a shift is a direct sum over the band, and its spread over
  * all shifts follows from the band's energy.
  */
-function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number): FoldPeak {
+function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number, cx = 0, cy = 0): FoldPeak {
   const { re, im } = scratch;
   let best = -Infinity;
   let bestShift: [number, number] = [0, 0];
@@ -988,9 +1025,9 @@ function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number): FoldPea
       let energy = 0;
       sums[0] = energies[0] = 0;
       for (let k = 0; k < plan.index.length; k++) {
-        if (dx === 0 && dy === 0) sum += re[k]!;
+        if (dx === 0 && dy === 0 && cx === 0 && cy === 0) sum += re[k]!;
         else {
-          const angle = (2 * Math.PI * (plan.fu[k]! * dx + plan.fv[k]! * dy)) / n;
+          const angle = (2 * Math.PI * (plan.fu[k]! * (dx + cx) + plan.fv[k]! * (dy + cy))) / n;
           sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
         }
         energy += re[k]! * re[k]! + im[k]! * im[k]!;
@@ -999,7 +1036,7 @@ function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number): FoldPea
       }
       for (const [from, to] of plan.ranges) {
         const score = (sums[to]! - sums[from]!) / Math.sqrt(energies[to]! - energies[from]! + 1e-30);
-        if (score > best) { best = score; bestShift = [dx, dy]; }
+        if (score > best) { best = score; bestShift = [dx + cx, dy + cy]; }
       }
     }
   }
@@ -1200,6 +1237,9 @@ interface PeakSearchResult {
   period: [number, number];
   rotation: number;
   mirrored: boolean;
+  /** Where the tile lies in the fold along the grid (bins of an n-grid, counted from the pixel at the corner), when the tile stands upright in it. */
+  shift?: [number, number];
+  n?: number;
 }
 
 interface Spectrum {
@@ -1367,24 +1407,29 @@ function keepBest(list: GridCandidate[], candidate: GridCandidate, limit: number
  * (`inside` points of each fell inside the spectrum): each half alone and both together are
  * put on one scale (standard deviations above what chance gives for that many points), and
  * the best counts. A reduced copy has lost the fine half, a picture of texture all over shows
- * little of the coarse half; neither should drag the other down. Returned as an equivalent sum
- * of eight peaks, so that the numbers stay comparable.
+ * little of the coarse half; neither should drag the other down. A half counts when three
+ * quarters of its points (`coarseEnough`, `fineEnough`) fell inside. Returned as an equivalent
+ * sum of eight peaks, so that the numbers stay comparable.
  */
-function standOut(spectrum: Spectrum, coarseSum: number, coarseInside: number, fineSum: number, fineInside: number): number {
+function standOut(spectrum: Spectrum, coarseSum: number, coarseInside: number, coarseEnough: number, fineSum: number, fineInside: number, fineEnough: number): number {
   const { peakMean } = spectrum;
   let best = -Infinity;
-  if (coarseInside >= SYNC_PEAKS - 2) best = (coarseSum - coarseInside * peakMean) / Math.sqrt(coarseInside);
-  if (fineInside >= SYNC_PEAKS - 2) {
+  if (coarseInside >= coarseEnough) best = (coarseSum - coarseInside * peakMean) / Math.sqrt(coarseInside);
+  if (fineInside >= fineEnough) {
     best = Math.max(best, (fineSum - fineInside * peakMean) / Math.sqrt(fineInside));
-    if (coarseInside >= SYNC_PEAKS - 2) best = Math.max(best, (coarseSum + fineSum - (coarseInside + fineInside) * peakMean) / Math.sqrt(coarseInside + fineInside));
+    if (coarseInside >= coarseEnough) best = Math.max(best, (coarseSum + fineSum - (coarseInside + fineInside) * peakMean) / Math.sqrt(coarseInside + fineInside));
   }
   if (best === -Infinity) return 0;
-  return Math.max(0.001, SYNC_PEAKS * peakMean + best * Math.sqrt(SYNC_PEAKS));
+  return Math.max(0.001, SYNC_PEAKS_BASE * peakMean + best * Math.sqrt(SYNC_PEAKS_BASE));
 }
 
+/** Points of a half of `count` that must fall inside the spectrum for the half to count: three quarters. */
+const enough = (count: number) => count - (count >> 2);
+
 /** How far the constellation stands out for the tile axes (fu, fv); see {@link standOut}. */
-function constellationScore(spectrum: Spectrum, sync: Array<[number, number]>, fu: Vec, fv: Vec): number {
+function constellationScore(spectrum: Spectrum, key: PixelKey, fu: Vec, fv: Vec): number {
   const { n, peaks } = spectrum;
+  const { sync, coarseSync } = key;
   const half = n / 2;
   const sums = [0, 0];
   const inside = [0, 0];
@@ -1394,11 +1439,11 @@ function constellationScore(spectrum: Spectrum, sync: Array<[number, number]>, f
     const ky = Math.round(n * (u * fu[1] + v * fv[1]));
     if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
     const value = peaks[((ky + n) % n) * n + ((kx + n) % n)]!;
-    const part = i < SYNC_PEAKS ? 0 : 1;
+    const part = i < coarseSync ? 0 : 1;
     sums[part]! += value > PEAK_CAP ? PEAK_CAP : value;
     inside[part]!++;
   }
-  return standOut(spectrum, sums[0]!, inside[0]!, sums[1]!, inside[1]!);
+  return standOut(spectrum, sums[0]!, inside[0]!, enough(coarseSync), sums[1]!, inside[1]!, enough(sync.length - coarseSync));
 }
 
 /**
@@ -1415,6 +1460,8 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
   const cos = new Float64Array(count);
   const sin = new Float64Array(count);
   const best: GridCandidate[] = [];
+  const coarseEnough = enough(key.coarseSync);
+  const fineEnough = enough(count - key.coarseSync);
   const step = (0.5 * Math.PI) / 180;
   for (const mirror of [1, -1]) {
     for (let angle = 0; angle < Math.PI; angle += step) {
@@ -1431,9 +1478,9 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
           if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
           const value = peaks[((ky + n) & (n - 1)) * n + ((kx + n) & (n - 1))]!;
           const capped = value > PEAK_CAP ? PEAK_CAP : value;
-          if (i < SYNC_PEAKS) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
+          if (i < key.coarseSync) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
         }
-        const score = standOut(spectrum, coarseSum, coarseInside, fineSum, fineInside);
+        const score = standOut(spectrum, coarseSum, coarseInside, coarseEnough, fineSum, fineInside, fineEnough);
         if (score <= 0) continue;
         if (best.length >= SQUARE_GRIDS_KEPT && score <= best[best.length - 1]!.score) continue;
         const c = Math.cos(angle) * inverse;
@@ -1458,7 +1505,7 @@ function searchUprightGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number
         const f = 1 / period;
         const fu: Vec = [ux * f, uy * f];
         const fv: Vec = [-uy * f * mirror, ux * f * mirror];
-        const score = constellationScore(spectrum, key.sync, fu, fv);
+        const score = constellationScore(spectrum, key, fu, fv);
         if (score > 0) keepBest(best, { score, fu, fv }, 4);
       }
     }
@@ -1498,6 +1545,10 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
   const best: GridCandidate[] = [];
   const minF = 1 / maxPeriod;
   const maxF = 1 / minPeriod;
+  // The pairs tried are eight points of each half, spread over its directions; the grid they give is scored on all.
+  const split = key.coarseSync;
+  const stride = Math.max(1, Math.round(split / SYNC_PEAKS_BASE));
+  const tried = (i: number) => (i < split ? i : i - split) % stride === 0;
   for (let a = 0; a < strong.length; a++) {
     for (let b = 0; b < strong.length; b++) {
       if (a === b) continue;
@@ -1505,11 +1556,13 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
         const ax = strong[a]!.x, ay = strong[a]!.y;
         const bx = strong[b]!.x * sign, by = strong[b]!.y * sign;
         for (let i = 0; i < key.sync.length; i++) {
+          if (!tried(i)) continue;
           const [u1, v1] = key.sync[i]!;
           // Both points from the same half: the coarse peaks, or the fine ones.
-          const half0 = i < SYNC_PEAKS ? 0 : SYNC_PEAKS;
-          for (let j = half0; j < half0 + SYNC_PEAKS; j++) {
-            if (i === j) continue;
+          const from = i < split ? 0 : split;
+          const to = i < split ? split : key.sync.length;
+          for (let j = from; j < to; j++) {
+            if (i === j || !tried(j)) continue;
             const [u2, v2] = key.sync[j]!;
             const det = u1 * v2 - u2 * v1;
             if (det === 0) continue;
@@ -1524,7 +1577,7 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
             // The axes of a stretched, turned picture stay near a right angle; a strong shear is not a copy we look for.
             const cosine = Math.abs(fu[0] * fv[0] + fu[1] * fv[1]) / (lu * lv);
             if (cosine > 0.5) continue;
-            const score = constellationScore(spectrum, key.sync, fu, fv);
+            const score = constellationScore(spectrum, key, fu, fv);
             if (score > 0) keepBest(best, { score, fu, fv }, 6);
           }
         }
@@ -1539,7 +1592,8 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
  * located to a fraction of a bin and the two tile axes are fitted to all of
  * them by least squares. Returns null when too few points stand out.
  */
-function fitGrid(spectrum: Spectrum, sync: Array<[number, number]>, start: GridCandidate): GridCandidate | null {
+function fitGrid(spectrum: Spectrum, key: PixelKey, start: GridCandidate): GridCandidate | null {
+  const { sync } = key;
   const { n, power } = spectrum;
   const half = n / 2;
   let fu = start.fu;
@@ -1578,7 +1632,7 @@ function fitGrid(spectrum: Spectrum, sync: Array<[number, number]>, start: GridC
     fu = [(sux * svv - svx * suv) / det, (suy * svv - svy * suv) / det];
     fv = [(svx * suu - sux * suv) / det, (svy * suu - suy * suv) / det];
   }
-  return { score: constellationScore(spectrum, sync, fu, fv), fu, fv };
+  return { score: constellationScore(spectrum, key, fu, fv), fu, fv };
 }
 
 /** Folds along a candidate grid and correlates with the key, the tile upright and turned by a half-turn. */
@@ -1597,6 +1651,7 @@ function verifyGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, grid: Grid
     period: [periodU, periodV],
     rotation: ((degrees % 360) + 360) % 360,
     mirrored: grid.fu[0] * grid.fv[1] - grid.fu[1] * grid.fv[0] < 0,
+    ...(halfTurn ? {} : { shift: upright.shift, n }),
   };
 }
 
@@ -1629,7 +1684,7 @@ function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: Gri
 }
 
 function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w, middle?: Whitened & { factor: number }): PeakSearchResult | null {
-  if (key.sync.length < 2 * SYNC_PEAKS - 2) return null;
+  if (key.coarseSync < enough(SYNC_PEAKS_BASE) || key.sync.length - key.coarseSync < enough(SYNC_PEAKS_BASE)) return null;
   let spectrum = peakSpectrum(w);
   /** What the spectrum in use was taken from; candidate grids are in its pixels. */
   let from = w;
@@ -1638,7 +1693,7 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
   let best: PeakSearchResult | null = null;
   const consider = (candidates: GridCandidate[]) => {
     for (const candidate of candidates) {
-      const fitted = fitGrid(spectrum, key.sync, candidate);
+      const fitted = fitGrid(spectrum, key, candidate);
       for (const grid of fitted ? [fitted] : [candidate]) {
         // Cycles per pixel of the picture the spectrum came from, in pixels of the sharp one.
         const ratio = sharp.factor / from.factor;
@@ -1650,7 +1705,7 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
         if (result.score >= REFINE_FROM) result = refineGrid(sharp, key, scratch, onSharp, result);
         // Reported in pixels of the reduced picture, as the caller expects.
         result.period = [(result.period[0] * sharp.factor) / w.factor, (result.period[1] * sharp.factor) / w.factor];
-        result.sync = constellationScore(spectrum, key.sync, grid.fu, grid.fv);
+        result.sync = constellationScore(spectrum, key, grid.fu, grid.fv);
         if (!best || result.score > best.score) best = result;
       }
       if (best && best.score >= SEARCH_CUT + 4) return true;
@@ -1686,6 +1741,297 @@ function ownFrameScore(image: RgbaImage, key: PixelKey): number {
   const plan = bandPlan(key, n);
   crossSpectrum(w, plan, [1 / px, 0], [0, 1 / py], n, scratch);
   return scoreNearZero(plan, scratch, n).score;
+}
+
+// ─── The mark at an offset its picture decides ────────────────────────────────
+
+export interface PlacedPixelMarkResult extends PixelMarkResult {
+  /** Found at the offset the key expects for this copy's own content. */
+  bound: boolean;
+  /** Where the tile grid was found against the copy's corner (tile cells), when a test that knows the frame found it. */
+  offset?: [number, number];
+  /** How many offsets the copy's content allowed (1, or more when some of its bits were too close to call). */
+  listed?: number;
+  /** The way round the copy was read when it bound (see orientImage). */
+  orientation?: number;
+}
+
+/**
+ * What the binding answers for a copy read some way round (0: as it is): the offsets, in tile
+ * cells, the key expects for that content. None for a copy with no content to speak of.
+ */
+export type OffsetsFor = (orientation: number) => Array<[number, number]>;
+
+/** A test that looks at 9·list shifts instead of 9: the cut that keeps the chance of passing it by luck (normal tail). */
+const listCut = (cut: number, list: number) => Math.sqrt(cut * cut + 2 * Math.log(Math.max(1, list)));
+
+/**
+ * The frame's own fold read at every shift (16,384 on the full grid) instead of nine: for a
+ * whole-picture copy whose mark does not lie where its content says (a transplanted mark, or a
+ * picture changed too far). The normal tail that puts nine shifts at 5.8 puts every shift at 7.0;
+ * measured on unmarked pictures in bench/offsets.ts (1,200 scores: highest 5.38).
+ */
+export const OWN_ALL_CUT = 7.0;
+/** A peak this high somewhere else, and clearly above what stands at the expected offset, is the mark: what stands at the expected offset is then one of its side lobes. */
+const ELSEWHERE_FROM = 6.5;
+const ELSEWHERE_ABOVE = 1;
+/**
+ * How far (tile cells) a mark may be read from where its picture's content puts it and still be
+ * that picture's. Measured (bench/offsets.ts): on the full grid no reading further than half a
+ * cell from the truth, on the 64-grid none further than 1.25.
+ */
+const offsetSlack = (n: number) => Math.max(1, (1.25 * TILE) / n);
+
+/**
+ * The copy read one of the eight ways round: o = swap + 2·flipX + 4·flipY (axes swapped, columns
+ * reversed, rows reversed), the same numbering as the content grid's.
+ */
+export function orientImage(image: RgbaImage, o: number): RgbaImage {
+  if (o === 0) return image;
+  const swap = o & 1, flipX = o & 2, flipY = o & 4;
+  const width = swap ? image.height : image.width;
+  const height = swap ? image.width : image.height;
+  const out = new Uint8ClampedArray(4 * width * height);
+  const from = new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height);
+  const to = new Uint32Array(out.buffer);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const a = swap ? y : x;
+      const b = swap ? x : y;
+      to[y * width + x] = from[(flipY ? image.height - 1 - b : b) * image.width + (flipX ? image.width - 1 - a : a)]!;
+    }
+  }
+  return { data: out, width, height };
+}
+
+type Reading = FoldPeak & { period: [number, number]; n: number };
+
+interface FrameReading {
+  /** The copy's own proportions, near the expected offsets. */
+  own: Reading;
+  /** The best of all proportions, near the expected offsets, and the proportions it was read at. */
+  aligned: Reading & { aspect: number };
+  /** The copy's own proportions, every shift. */
+  all: Reading | null;
+}
+
+/** One fold at the period the copy's size gives for these proportions: read near each expected offset, and at every shift when asked. */
+function readAspect(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, aspect: number, offsets: Array<[number, number]>, everyShift: boolean): { near: Reading; all: Reading | null } | null {
+  const px = w.width / (TILES_PER_SHORT_SIDE * Math.max(1, aspect));
+  const py = w.height / (TILES_PER_SHORT_SIDE * Math.max(1, 1 / aspect));
+  if (Math.min(px, py) < 8) return null;
+  const n = gridFor(Math.min(px, py));
+  const plan = bandPlan(key, n);
+  crossSpectrum(w, plan, [1 / px, 0], [0, 1 / py], n, scratch);
+  const period: [number, number] = [px * w.factor, py * w.factor];
+  let near: Reading = { score: -Infinity, shift: [0, 0], period, n };
+  for (const [ox, oy] of offsets) {
+    // A tile written ox cells on shows in the fold ox cells back.
+    const peak = scoreNearZero(plan, scratch, n, (-ox * n) / TILE, (-oy * n) / TILE);
+    if (peak.score > near.score) near = { ...peak, period, n };
+  }
+  return { near, all: everyShift ? { ...scoreAllShifts(plan, scratch, n, plan.ranges.length, false), period, n } : null };
+}
+
+/** The frame tests: the copy's own proportions first, then the usual ones (a stretched copy). */
+function readFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>): FrameReading {
+  const blank: Reading = { score: -Infinity, shift: [0, 0], period: [0, 0], n: 0 };
+  const reading: FrameReading = { own: blank, aligned: { ...blank, aspect: 0 }, all: null };
+  const tried = new Set<string>();
+  let first = true;
+  for (const aspect of [w.width / w.height, ...KNOWN_ASPECTS]) {
+    const isOwn = first;
+    first = false;
+    const px = w.width / (TILES_PER_SHORT_SIDE * Math.max(1, aspect));
+    const py = w.height / (TILES_PER_SHORT_SIDE * Math.max(1, 1 / aspect));
+    const id = `${px.toFixed(2)}:${py.toFixed(2)}`;
+    if (tried.has(id)) continue;
+    tried.add(id);
+    const read = readAspect(w, key, scratch, aspect, offsets, isOwn);
+    if (!read) continue;
+    if (isOwn) {
+      reading.own = read.near;
+      reading.all = read.all;
+    }
+    if (read.near.score > reading.aligned.score) reading.aligned = { ...read.near, aspect };
+  }
+  return reading;
+}
+
+/** A shift of the fold (bins of an n-grid) as the offset of the tile grid in cells, 0 to 128. */
+const offsetOfShift = (shift: [number, number], n: number): [number, number] => [(((-shift[0] * TILE) / n) % TILE + TILE) % TILE, (((-shift[1] * TILE) / n) % TILE + TILE) % TILE];
+
+/** Is this offset (cells) one the content allows, to within what a reading on an n-grid can be off by? */
+function expectedOffset(at: [number, number], offsets: Array<[number, number]>, n: number, extra = 0): boolean {
+  const slack = offsetSlack(n) + extra;
+  const apart = (a: number, b: number) => { const d = Math.abs(a - b) % TILE; return Math.min(d, TILE - d); };
+  return offsets.some((o) => apart(o[0], at[0]) <= slack && apart(o[1], at[1]) <= slack);
+}
+
+/** The mark stands somewhere else in this fold: a clear peak, away from every expected offset, above what the expected offsets hold. */
+function markElsewhere(all: Reading | null, near: number, offsets: Array<[number, number]>): boolean {
+  if (!all || all.score < ELSEWHERE_FROM || all.score <= near + ELSEWHERE_ABOVE) return false;
+  return !expectedOffset(offsetOfShift(all.shift, all.n), offsets, all.n);
+}
+
+interface FrameVerdict {
+  /** The mark is in this frame. */
+  found: boolean;
+  /** And where the content says. */
+  bound: boolean;
+  score: number;
+  cut: number;
+  period: [number, number];
+  offset?: [number, number];
+  /** What the tests reached, for a copy in which nothing was found: [score, cut]. */
+  tests: Array<[number, number]>;
+}
+
+/**
+ * A copy that kept the whole picture, standing upright: is the mark there, and is it where the
+ * copy's content says? `looks`: how many times over the expected offsets are being asked (ways round).
+ */
+function judgeFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>, ways = 1): FrameVerdict {
+  const frame = readFrame(w, key, scratch, offsets);
+  const frameCut = listCut(FRAME_CUT, offsets.length * ways);
+  const alignedCut = listCut(ALIGNED_CUT, offsets.length * ways);
+  const tests: Array<[number, number]> = [[offsets.length ? frame.own.score : 0, frameCut], [offsets.length ? frame.aligned.score : 0, alignedCut], [frame.all?.score ?? 0, OWN_ALL_CUT]];
+  // The content says where the tile grid starts: nine shifts to an offset, as the frame test always looked.
+  if (offsets.length && frame.own.score >= frameCut && !markElsewhere(frame.all, frame.own.score, offsets)) {
+    return { found: true, bound: true, score: frame.own.score, cut: frameCut, period: frame.own.period, offset: offsetOfShift(frame.own.shift, frame.own.n), tests };
+  }
+  if (offsets.length && frame.aligned.score >= alignedCut) {
+    // A stretched copy: the same question at the proportions it was found at.
+    const again = readAspect(w, key, scratch, frame.aligned.aspect, offsets, true);
+    if (again && !markElsewhere(again.all, frame.aligned.score, offsets)) {
+      return { found: true, bound: true, score: frame.aligned.score, cut: alignedCut, period: frame.aligned.period, offset: offsetOfShift(frame.aligned.shift, frame.aligned.n), tests };
+    }
+    if (again?.all && again.all.score >= OWN_ALL_CUT) return { found: true, bound: false, score: again.all.score, cut: OWN_ALL_CUT, period: again.all.period, offset: offsetOfShift(again.all.shift, again.all.n), tests };
+  }
+  // The frame, read at every shift: found wherever it lies, bound when that is where the content says.
+  const all = frame.all;
+  if (all && all.score >= OWN_ALL_CUT) {
+    const offset = offsetOfShift(all.shift, all.n);
+    return { found: true, bound: expectedOffset(offset, offsets, all.n), score: all.score, cut: OWN_ALL_CUT, period: all.period, offset, tests };
+  }
+  return { found: false, bound: false, score: 0, cut: frameCut, period: [0, 0], tests };
+}
+
+/**
+ * Looks for the mark of `key` in `image`, written at an offset its picture decided, and says
+ * whether it lies where this copy's content says it should (`bound`).
+ */
+export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFor: OffsetsFor, options: { everyOrientation?: boolean } = {}): PlacedPixelMarkResult {
+  const none: PlacedPixelMarkResult = { detected: false, bound: false, score: 0, mode: "none", cut: SEARCH_CUT, keyId: key.id };
+  if (Math.min(image.width, image.height) < 48) return none;
+
+  // 1. The copy kept the frame.
+  const w = whiten(image, 640);
+  const scratch = foldScratch(Math.max(w.width, w.height, image.width, image.height));
+  const offsets = offsetsFor(0);
+  const upright = judgeFrame(w, key, scratch, offsets);
+  if (upright.found) {
+    return { detected: true, bound: upright.bound, score: upright.score, mode: "aligned", period: upright.period, cut: upright.cut, keyId: key.id, offset: upright.offset, listed: offsets.length, ...(upright.bound ? { orientation: 0 } : {}) };
+  }
+  const tests = upright.tests;
+  const nearest = (): PlacedPixelMarkResult => {
+    let best = tests[0]!;
+    for (const test of tests) if (test[0] / test[1] > best[0] / best[1]) best = test;
+    return { ...none, score: Math.max(0, best[0]), cut: best[1] };
+  };
+
+  // 1b. A piece cut out of a picture of a usual size and not scaled (as before: every shift, so the offset costs nothing).
+  let cut = { score: -Infinity, period: 0 };
+  for (const short of USUAL_SHORT_SIDES) {
+    const period = short / TILES_PER_SHORT_SIDE / w.factor;
+    if (period < 96 || period > 2 * Math.max(w.width, w.height)) continue;
+    const plan = bandPlan(key, 128);
+    crossSpectrum(w, plan, [1 / period, 0], [0, 1 / period], 128, scratch);
+    const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
+    if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
+  }
+  if (cut.score >= SEARCH_CUT) {
+    const plan = bandPlan(key, 128);
+    const near = cut.period / w.factor;
+    for (let k = -8; k <= 8; k++) {
+      if (k === 0) continue;
+      const period = near * (1 + 0.002 * k);
+      crossSpectrum(w, plan, [1 / period, 0], [0, 1 / period], 128, scratch);
+      const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
+      if (peak.score > cut.score) cut = { score: peak.score, period: period * w.factor };
+    }
+    return { detected: true, bound: false, score: cut.score, mode: "search", period: [cut.period, cut.period], rotation: 0, mirrored: false, cut: SEARCH_CUT, keyId: key.id };
+  }
+  tests.push([cut.score, SEARCH_CUT]);
+
+  // 2. Unknown geometry: the synchronisation peaks give the tile grid (as before).
+  const coarse = whiten(image, 448);
+  const sharp = w.factor === 1 ? w : whiten(image, 1100);
+  const onSharp = sharp.factor < coarse.factor ? sharp : coarse;
+  const found = searchByPeaks(coarse, key, scratch, onSharp, w);
+  tests.push([found?.score ?? 0, SEARCH_CUT]);
+  const searched = found !== null && found.score >= SEARCH_CUT;
+  // The ways round a whole picture can lie that this copy has not been read in yet.
+  let ways: number[] = [];
+  let bound = false;
+  let listed: number | undefined;
+  let orientation: number | undefined;
+  if (searched) {
+    const off = Math.abs(((found.rotation + 45) % 90) - 45);
+    const quarter = Math.round(found.rotation / 90) % 4;
+    const parity = (o: number) => ((o & 1) + ((o >> 1) & 1) + ((o >> 2) & 1)) % 2 === 1;
+    // A mirror image is an odd number of: axes swapped, columns reversed, rows reversed. A quarter turn swaps the axes.
+    if (off <= 3 && (quarter !== 0 || found.mirrored)) ways = [1, 2, 3, 4, 5, 6, 7].filter((o) => parity(o) === found.mirrored && ((o & 1) === 1) === (quarter % 2 === 1));
+    else if (off <= 1 && found.shift && found.n && offsets.length) {
+      // Upright and found by its peaks only (the frame test fell short, for instance on a
+      // thumbnail whose sides were rounded apart). If the grid found is the frame's own, four
+      // tiles to the shorter side of the picture, the corner pixel is the picture's corner and the
+      // fold's shift is the offset.
+      const tilesX = coarse.width / found.period[0];
+      const tilesY = coarse.height / found.period[1];
+      const fits = (tiles: number) => Math.abs(tiles / TILES_PER_SHORT_SIDE - 1) < 0.02;
+      if (fits(Math.min(tilesX, tilesY))) {
+        bound = expectedOffset(offsetOfShift(found.shift, found.n), offsets, found.n, 1);
+        listed = offsets.length;
+        if (bound) orientation = 0;
+      }
+    }
+  } else if (options.everyOrientation) ways = [1, 2, 3, 4, 5, 6, 7];
+  // 3. A whole picture mirrored or turned by quarter turns still has its frame: set upright, it is
+  // read like any other, at the offset its content says.
+  let turned: (FrameVerdict & { orientation: number; listed: number }) | null = null;
+  for (const o of ways) {
+    const expected = offsetsFor(o);
+    if (!expected.length) continue;
+    const verdict = judgeFrame(whiten(orientImage(image, o), 640), key, scratch, expected, ways.length);
+    if (!searched) tests.push(...verdict.tests);
+    if (verdict.found && (!turned || (verdict.bound && !turned.bound) || (verdict.bound === turned.bound && verdict.score > turned.score))) turned = { ...verdict, orientation: o, listed: expected.length };
+  }
+  if (searched) {
+    if (turned?.bound) {
+      bound = true;
+      listed = turned.listed;
+      orientation = turned.orientation;
+    }
+    return {
+      detected: true,
+      bound,
+      score: found.score,
+      mode: "search",
+      period: [found.period[0] * coarse.factor, found.period[1] * coarse.factor],
+      rotation: found.rotation,
+      mirrored: found.mirrored,
+      cut: SEARCH_CUT,
+      keyId: key.id,
+      ...(listed === undefined ? {} : { listed }),
+      ...(orientation === undefined ? {} : { orientation }),
+    };
+  }
+  if (turned) {
+    const o = turned.orientation;
+    return { detected: true, bound: turned.bound, score: turned.score, mode: "aligned", period: turned.period, cut: turned.cut, keyId: key.id, offset: turned.offset, listed: turned.listed, orientation: o, mirrored: ((o & 1) + ((o >> 1) & 1) + ((o >> 2) & 1)) % 2 === 1 };
+  }
+  return nearest();
 }
 
 /** For the robustness bench and tests only. */

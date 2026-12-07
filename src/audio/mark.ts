@@ -15,9 +15,12 @@
  * gives the quiet stretches between the sound's own partials (where the mark
  * is strongest next to the sound) the most say.
  *
- * The sequence is derived from a secret key, so reading or forging the mark
- * needs the key; the mark carries one bit (ours / not ours) per key. This
- * module works on samples: decoding and encoding are the host's business.
+ * The sequence is derived from a secret key: making the mark and reading it
+ * need the key. Every sound of a key carries the same sequence, as every
+ * picture carries the same tile, and the picture's tile can be copied from a
+ * marked picture without the key (docs/MEASURED.md); that has not been tried
+ * on sound. The mark carries one bit (ours / not ours) per key. This module
+ * works on samples: decoding and encoding are the host's business.
  */
 import { fft } from "../fft.ts";
 import { BALANCE_RATE, createBalanceStage, deriveBalanceKey, readBalance, searchBalance, type BalanceKey, type Stage } from "./balance.ts";

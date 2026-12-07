@@ -1,5 +1,312 @@
 # Measured
 
+## The picture mark: layers of different kinds, read together (2026-12-07)
+
+`derivePictureKey`, `embedPictureMark`, `detectPictureMark`. One picture carries three marks that
+fail in different places, and the detector judges their readings together.
+
+- **light**: the mean brightness of each of 16 × 16 cells of the frame is moved onto a keyed
+  lattice (step 3 grey levels, so a cell's mean moves by a level and a half at most) by a smooth
+  change of the light. A copy keeps those means through any codec and any reduction; a piece cut
+  out has other cells and is not read.
+- **cuts**: a second lattice of the same kind on square cells of 32 pixels, its offsets repeating
+  every sixteen cells. It needs no frame: every start within a cell is tried, at eight sizes (as
+  marked, 0.5, 0.75, 2/3, 1.5, 2, 1.25, 0.25). It reads a piece once a codec or a reduction has
+  taken the grain. A size between those is not read.
+- **tile**: the keyed grain tile of the sections below. Read in a piece, a page, a turned copy,
+  under pen strokes; lost where a codec smooths flat colour.
+
+What one reading learns the others use. A copy that nothing binds is set upright by its own
+straight lines (the angle at which its edges, summed along turned rows and columns, pile up
+sharpest) and the light is read again. A change of contrast is looked for as the one scale of
+brightness, between 0.8 and 1.25, that puts the cells back on their lattice. Each layer's score
+is turned into how unlikely it is on an unmarked picture and the three are added up (Fisher's
+rule), so readings each a little under their cut can pass together.
+
+Light and tile are bound to their picture with nothing kept by the host: the lattice's offsets
+are a keyed function (SipHash-2-4) of this picture's own coarse light, and the tile's grid starts
+at an offset that is a keyed function of the picture's coarse layout, where the detector, working
+the same bits out of the copy, looks for it. The lattice for cuts is the same in every picture of
+a key and binds nothing.
+
+Paper white is left to the grain. Before anything else white and black get one level of room
+(255 becomes 254, all over), because a pixel at the end of the scale can be moved one way only
+and half the grain written there was lost; the light then changes no cell that is white all
+over, and a cell that is mostly white is sent down to its lattice point when lifting its few
+dark pixels would change the picture more.
+
+`node bench/picture.ts --stack` against `node bench/picture.ts` (the tile alone, with the host's
+records). Left: the five sample pictures of the demo. Right: 159 screenshots of 800×500 (every
+third of the 477 of a later section), fifteen processes with `--shard`.
+
+| change to the copy | tile alone, 5 | found, 5 | bound, 5 | tile alone, 159 | found, 159 | bound, 159 | read by, of 159 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| unchanged | 5/5 | 5/5 | 5/5 | 159/159 | 159/159 | 159/159 | light 159, tile 159 |
+| jpeg 75 | 5/5 | 5/5 | 5/5 | 115/159 | 159/159 | 159/159 | light 159, tile 159 |
+| jpeg 50 | 5/5 | 5/5 | 5/5 | 80/159 | 159/159 | 159/159 | light 159, tile 106 |
+| webp 60 | 3/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159, tile 1 |
+| half size, jpeg 80 | 5/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159, tile 1 |
+| mirrored | 5/5 | 5/5 | 5/5 | 159/159 | 159/159 | 159/159 | light 159, tile 159 |
+| turned a quarter, jpeg 80 | 5/5 | 5/5 | 5/5 | 100/159 | 159/159 | 159/159 | light 159, tile 159 |
+| quarter cut out | 5/5 | 5/5 | 0/5 | 159/159 | 159/159 | 0/159 | tile 159 |
+| thumbnail 512 jpeg 80 | 1/5 | 5/5 | 5/5 | 13/159 | 159/159 | 159/159 | light 159, tile 83 |
+| thumbnail 256 jpeg 80 | 0/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159 |
+| square cut from the middle, 400 px, jpeg 80 | 5/5 | 5/5 | 0/5 | 32/159 | 159/159 | 0/159 | cuts 66, tile 92, together 1 |
+| stretched 1.3 wide, jpeg 85 | 5/5 | 5/5 | 5/5 | 141/159 | 159/159 | 159/159 | light 159, tile 158 |
+| stretched to 0.75 wide, half size, jpeg 80 | 1/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159 |
+| half cut out, then half size, jpeg 80 | 2/5 | 5/5 | 0/5 | 0/159 | 120/159 | 0/159 | cuts 120 |
+| in a page 0.83, png | 5/5 | 5/5 | 5/5 | 159/159 | 159/159 | 159/159 | light 159, tile 159 |
+| in a page 0.66, png | 5/5 | 5/5 | 5/5 | 80/159 | 159/159 | 159/159 | light 159, tile 142 |
+| in a page 0.66, jpeg 80 | 5/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159 |
+| in a page 0.66, webp 82 | 3/5 | 5/5 | 5/5 | 0/159 | 158/159 | 158/159 | light 158 |
+| in a page 0.66 as a canvas draws it, png | 5/5 | 5/5 | 5/5 | 128/159 | 159/159 | 158/159 | light 158, tile 152 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 5/5 | 5/5 | 5/5 | 4/159 | 159/159 | 159/159 | light 159, tile 49 |
+| in a page 0.5, png | 5/5 | 5/5 | 5/5 | 51/159 | 159/159 | 159/159 | light 159, tile 37 |
+| in a page 0.41, jpeg 85 | 0/5 | 4/5 | 4/5 | 0/159 | 159/159 | 159/159 | light 159 |
+| in a page 0.83, partly off screen | 5/5 | 5/5 | 0/5 | 158/159 | 157/159 | 0/159 | tile 157 |
+| in a page 1.25 (zoomed), png | 5/5 | 5/5 | 0/5 | 159/159 | 159/159 | 159/159 | light 159, tile 159 |
+| turned 7°, 0.7, jpeg 75 | 5/5 | 5/5 | 5/5 | 0/159 | 159/159 | 159/159 | light 159, tile 10 |
+| mirrored, turned 33° | 5/5 | 5/5 | 5/5 | 159/159 | 159/159 | 159/159 | light 159, tile 159 |
+| ten pen strokes, 70 % crop, mirrored | 4/5 | 5/5 | 0/5 | 107/159 | 122/159 | 0/159 | tile 122 |
+| all | 109/135 | 134/135 | 104/135 | 1963/4293 | 4214/4293 | 3496/4293 | light 3496, cuts 186, tile 2382, together 1 |
+
+- The same bench on the two layers this mark had earlier the same day (light on the frame and
+  tile, no lattice for cuts, no setting upright, no scale of brightness, white darkened by the
+  light): 133/135 and 95/135 on the five; 3,873/4,293 found and 3,180 bound on the 159. The rows
+  that moved on the 159: "turned 7°, 0.7, jpeg 75" 2 to 159, "square cut from the middle, 400 px, jpeg 80" 92 to 159, "half cut out, then half size, jpeg 80" 0 to 120, "mirrored, turned
+  33°" bound 0 to 159.
+- The change made to one picture, added to another of the same size, on the 159: found in
+  318 of 318 (the tile and the lattice for cuts are there) and bound in 1. Two screenshots of one layout have the
+  same coarse light, and so the same lattice. On the five this run made no pairs (one picture to
+  a process); the earlier build: found 5 of 6, bound 0 of 6.
+- Unmarked pictures, as they are, in a page and at half size, two keys: none found in 30
+  readings of the five (highest score 1.84 against a cut of 4.61), none in 954 readings of the 159,
+  and none in 2,862 readings of all 477 screenshots (highest 3.63, 99 % under 2.69, median
+  0.50). By layer, the same 2,862: light median 4.65, 99 % under 5.80, highest 6.48 (cut 7.5);
+  tile 5.00, 5.90, 6.64 (cut 7.5 when searched for); cuts 5.71, 6.40, 6.73 (cut 7.8).
+- Where the cuts come from. A reading of either lattice is the length of a sum of unit vectors
+  of keyed directions, in its own standard deviations, so on a picture that is not the key's one
+  reading passes z with chance exp(-z²/2). The light makes under 300,000 readings of a copy
+  (frames, orientations, readings of the signature, scales of brightness, and once more upright):
+  at most 2 in ten million copies pass 7.5. The lattice for cuts makes 34 million (8 sizes, 1,024
+  starts, 256 shifts, 8 orientations, twice): at most 2 in a million pass 7.8. Both are derived,
+  not counted; the counts above are far too small to show such a rate and only do not contradict
+  it. The tile's cuts are those of the sections below.
+- Turned copies, five turns, three keys: 75 of 75 on the five. On the 159 the final build was
+  run without this part; the build before white got its level of room found 2,385 of 2,385.
+- What it does to the picture: 40.2 to 45.1 dB on the five (the tile alone: 41.9 to 52.7), and
+  40.5 to 45.5 dB, median 42.5, on the 159 (the two layers before: 41.0 to 48.3, median 44.5;
+  the tile alone: about 53). The level of room on white counts in that figure and is the same
+  all over. The change of the light is smooth, without grain: at sixteen times it shows as soft
+  patches of 32 to 50 pixels where the picture has content, and as nothing on paper white.
+  Nobody but the author has compared marked and plain pictures, and not under controlled
+  conditions.
+- Time, 800×500, script, one core of a laptop with other work running beside it, three
+  pictures: marking 126 to 194 ms; reading a marked copy 120 to 180 ms; an unmarked one 1.8 to
+  2.1 s, of which the lattice for cuts takes 1.0 to 1.1 s.
+
+### What the lattice for cuts costs and buys
+
+`--tune` on 54 of the 159 (every third), all 27 changes:
+
+| | found | 400 px square cut, jpeg 80 | half cut out, half size, jpeg 80 | pen strokes, crop, mirrored | PSNR, medians of three thirds |
+| --- | --- | --- | --- | --- | --- |
+| as written (frame step 3, cuts step 3) | 1,436/1,458 | 54/54 | 46/54 | 40/54 | 42.3 to 42.8 dB |
+| `cutsStep=2` | 1,400/1,458 | 53/54 | 10/54 | 41/54 | 43.3 to 43.9 dB |
+| `step=2.5,cutsStep=2` | 1,404/1,458 | 54/54 | 13/54 | 44/54 | 43.9 to 44.5 dB |
+| `cuts=0`: no second lattice | 1,369/1,458 | 31/54 | 0/54 | 42/54 | 44.8 to 45.1 dB |
+
+Every other row is the same to within two copies. The second lattice costs about two and a half
+decibels and reads the pieces that were re-saved; at step 2 it costs one and reads almost none of
+the pieces that were also reduced. `derivePictureKey(secret, id, { cuts: false })` leaves it out.
+
+### Changes of tone, six screenshots (a one-off script, not in the repository)
+
+| change to the copy | found | bound |
+| --- | --- | --- |
+| contrast × 0.90 about the middle, jpeg 80 | 6/6 | 6/6 |
+| every channel × 0.85, half size, jpeg 80 | 6/6 | 6/6 |
+| gamma 1.1, jpeg 85 | 6/6 | 6/6 |
+| levels stretched from 3 % and 97 %, jpeg 85 | 4/6 | 4/6 |
+| contrast × 1.10 about the middle, webp 60 | 0/6 | 0/6 |
+
+More contrast pushes white past the end of the scale; a cell that is part white is then no
+longer a multiple of what it was, and no one scale of brightness brings the cells back. Turned
+copies of the same six (−3.3° as JPEG 85; 7° at 0.7 as JPEG 75; 21° at half size as JPEG 80):
+the angle was found to within 0.07° in all eighteen, and the light read 9.6 to 15.1 against its
+cut of 7.5 (measured on the build before the second lattice was added).
+
+### What is still not read, and what was tried and left out
+
+- A piece at a size that is not one of the eight; a piece under pen strokes once the grain is
+  gone (122 of 159 above, all by the tile: a stroke crosses most cells of 32 pixels); a third of the
+  pieces that were halved and saved as JPEG (120 of 159).
+- How strong the binding is: the tile's offset was measured at about 11 bits on the five
+  pictures (a transplanted change lands on an allowed offset about once in 1,800); pictures that
+  share a coarse layout share an offset and a lattice.
+- A mark in the picture's own shading lines, with no frame and no grid, was the third layer of
+  an earlier stack in a scratch workbench: 135 of 135 on the five sample pictures. On the
+  screenshots, in the three of fifteen processes looked at before the run was stopped, it read
+  3 of 11 copies after JPEG 75 (twice) and 0 of 10 after JPEG 50; it took about 40 seconds to
+  mark a picture on the shared machine, and an independent check found its mottling plain on flat sky. Not in the library.
+- Moving each cell only part of the way to its lattice point (the least change for the same
+  reading, as matrix embedding does for payloads): at 0.8 of the way, on six screenshots, the
+  light's part of the change fell by 0.9 to 1.6 dB and the lattice for cuts read 18 to 36 %
+  lower, the frame about 10 %. No gain over a smaller step; it is what `strength` under 1 does.
+- Choosing which lattice point each small cell takes by how hard the solved field pulls against
+  it, instead of the present rule: no smaller a change on six screenshots (42.2 to 43.8 dB
+  against 42.4 to 44.5, light alone). Left out.
+
+## Picture mark: a found mark and the picture it is on (2026-12-07)
+
+The README said that forging the mark needs the key. Making the mark does; copying it does not.
+Every picture of a key carries the same tile, repeated at least sixteen times, and on flat ground
+the picture has nothing of its own at that grain, so the tile can be estimated from a marked
+picture and added to another. Tried on the five sample pictures (`demo/pictures`), key not used:
+the estimate from one marked picture, added to a photograph that was never marked.
+
+| copy of the photograph | PSNR | score | cut | found |
+| --- | --- | --- | --- | --- |
+| unmarked | | 5.67 | 7.5 | no |
+| marked with the key | 46.0 dB | 29.72 | 5.8 | yes |
+| the estimate from one marked picture (each of four, alone) | 48.2 to 48.4 dB | 17.2 to 27.3 | 5.8 | 4 of 4 |
+| the same estimate taken from the four pictures unmarked | | 4.8 to 5.2 | 7.5 | 0 of 4 |
+
+Taking the mark away with the same estimate did not work: after subtracting it the mark was
+still found in 22 of 24 tries. These two results come from a one-off script that is not in the
+repository; everything below is `bench/picture.ts`.
+
+No mark that says the same thing in every picture can prevent this. What answers it is a second
+question, asked of whole pictures: is this one of the pictures that were marked?
+`pixelMarkRecord` gives what the host keeps of a marked picture (the key's id and the
+fingerprint, 64 hex digits), `verifyPixelMark` looks for the mark and then for the record of the
+picture it is on, and only both together are `bound`. A copy found mirrored or turned by quarter
+turns is set upright before it is compared.
+
+`node bench/picture.ts` on the five sample pictures as they are (1024×1024 and 1248×832),
+one key, records of all five handed in. The pages, the geometry and the pen strokes are the
+bench's own and the codecs are ImageMagick's, so the counts are not those of the suite further
+down, which is not in the repository. The last column is the same run with `--scheme 4` (next
+section).
+
+| change to the copy | found | bound to its record | found, scheme 4 |
+| --- | --- | --- | --- |
+| unchanged | 5/5 | 5/5 | 5/5 |
+| jpeg 75 | 5/5 | 5/5 | 5/5 |
+| jpeg 50 | 5/5 | 5/5 | 5/5 |
+| webp 60 | 3/5 | 3/5 | 3/5 |
+| half size, jpeg 80 | 5/5 | 5/5 | 5/5 |
+| mirrored | 5/5 | 5/5 | 5/5 |
+| turned a quarter, jpeg 80 | 5/5 | 5/5 | 5/5 |
+| quarter cut out | 5/5 | 0/5 | 5/5 |
+| thumbnail 512 jpeg 80 | 1/5 | 1/5 | 3/5 |
+| thumbnail 256 jpeg 80 | 0/5 | 0/5 | 0/5 |
+| square cut from the middle, 400 px, jpeg 80 | 5/5 | 0/5 | 4/5 |
+| stretched 1.3 wide, jpeg 85 | 5/5 | 5/5 | 5/5 |
+| stretched to 0.75 wide, half size, jpeg 80 | 1/5 | 1/5 | 3/5 |
+| half cut out, then half size, jpeg 80 | 2/5 | 0/5 | 2/5 |
+| in a page 0.83, png | 5/5 | 0/5 | 5/5 |
+| in a page 0.66, png | 5/5 | 0/5 | 5/5 |
+| in a page 0.66, jpeg 80 | 5/5 | 0/5 | 5/5 |
+| in a page 0.66, webp 82 | 3/5 | 0/5 | 3/5 |
+| in a page 0.66 as a canvas draws it, png | 5/5 | 0/5 | 5/5 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 5/5 | 0/5 | 5/5 |
+| in a page 0.5, png | 5/5 | 0/5 | 5/5 |
+| in a page 0.41, jpeg 85 | 0/5 | 0/5 | 0/5 |
+| in a page 0.83, partly off screen | 5/5 | 0/5 | 5/5 |
+| in a page 1.25 (zoomed), png | 5/5 | 0/5 | 5/5 |
+| turned 7°, 0.7, jpeg 75 | 5/5 | 0/5 | 4/5 |
+| mirrored, turned 33° | 5/5 | 0/5 | 5/5 |
+| ten pen strokes, 70 % crop, mirrored | 4/5 | 0/5 | 5/5 |
+| all | 109/135 | 40/135 | 112/135 |
+
+No copy was bound to the record of another picture (0 of 135). The key's own tile written onto a
+picture that has no record, which no copy of the tile can better: found 5 of 5, bound 0 of 5, the
+nearest record 114 bits away (the cut is 40; the application the fingerprint came from measured
+2 of 113,526 pairs of different pictures within it).
+
+What the record does not reach: a piece cut out, a picture inside a page and a copy turned by an
+odd angle are found and stay unbound, because their fingerprint is not the whole picture's. And
+the fingerprint is a likeness, not a seal: a picture made to share the coarse layout of a
+recorded one would bind. Sound and video repeat one sequence and one tile in the same way;
+copying their marks has not been tried, and they have no record.
+
+## Picture mark on small flat pictures: 159 screenshots of 800×500 (2026-12-07)
+
+Everything else in this file was measured on pictures of 1024 px and more on the short side.
+`bench/picture.ts --dir` on every third of 477 screenshots of documents and interfaces
+(WebP, 800×500, flat colour and text; the set is the application's and not in this repository),
+scheme 3, fifteen processes with `--shard`. The last column is the same run with two tiles
+across the short side instead of four (`TILES_PER_SHORT_SIDE` changed in the source), so that a
+tile is as many pixels as in a 1024 px picture.
+
+| change to the copy | found | bound to its record | found, two tiles |
+| --- | --- | --- | --- |
+| unchanged | 159/159 | 159/159 | 159/159 |
+| jpeg 75 | 115/159 | 115/159 | 158/159 |
+| jpeg 50 | 80/159 | 80/159 | 108/159 |
+| webp 60 | 0/159 | 0/159 | 1/159 |
+| half size, jpeg 80 | 0/159 | 0/159 | 7/159 |
+| mirrored | 159/159 | 159/159 | 159/159 |
+| turned a quarter, jpeg 80 | 100/159 | 100/159 | 108/159 |
+| quarter cut out | 159/159 | 0/159 | 145/159 |
+| thumbnail 512 jpeg 80 | 13/159 | 13/159 | 69/159 |
+| thumbnail 256 jpeg 80 | 0/159 | 0/159 | 0/159 |
+| square cut from the middle, 400 px, jpeg 80 | 32/159 | 0/159 | 43/159 |
+| stretched 1.3 wide, jpeg 85 | 141/159 | 141/159 | 85/159 |
+| stretched to 0.75 wide, half size, jpeg 80 | 0/159 | 0/159 | 0/159 |
+| half cut out, then half size, jpeg 80 | 0/159 | 0/159 | 0/159 |
+| in a page 0.83, png | 159/159 | 0/159 | 157/159 |
+| in a page 0.66, png | 80/159 | 0/159 | 133/159 |
+| in a page 0.66, jpeg 80 | 0/159 | 0/159 | 0/159 |
+| in a page 0.66, webp 82 | 0/159 | 0/159 | 0/159 |
+| in a page 0.66 as a canvas draws it, png | 128/159 | 0/159 | 147/159 |
+| in a page 0.8 as a canvas draws it, jpeg 85 | 4/159 | 0/159 | 35/159 |
+| in a page 0.5, png | 51/159 | 0/159 | 62/159 |
+| in a page 0.41, jpeg 85 | 0/159 | 0/159 | 0/159 |
+| in a page 0.83, partly off screen | 158/159 | 0/159 | 95/159 |
+| in a page 1.25 (zoomed), png | 159/159 | 0/159 | 159/159 |
+| turned 7°, 0.7, jpeg 75 | 0/159 | 0/159 | 4/159 |
+| mirrored, turned 33° | 159/159 | 0/159 | 159/159 |
+| ten pen strokes, 70 % crop, mirrored | 107/159 | 0/159 | 9/159 |
+| all | 1963/4293 | 767/4293 | 2002/4293 |
+
+At this size the mark holds only where the copy keeps its pixels: untouched, mirrored, cut,
+in a page without a codec. JPEG 50 leaves half, and WebP, or a reduction with any codec after
+it, leaves nothing. The Limits say as much of flat drawings; what was not known is how much
+sooner it sets in at 800×500 than at 1024, where the flat set of twelve was found 12 of 12
+after JPEG 50 and after half size with JPEG 80. Larger tiles do not mend it: they gain under
+JPEG and in thumbnails and lose as much on cut and stretched copies.
+
+## Picture mark, scheme 4: the synchronisation spread over sixteen points (2026-12-07)
+
+Not the default. `derivePixelKey(secret, id, 4)`.
+
+Scheme 3 gives each part of the tile eight synchronisation sinusoids, in eight directions: on
+flat colour they add up to a regular lattice, which is what the difference to the original
+shows there. Scheme 4 spreads the same energy over sixteen, each half as strong, and the lattice
+becomes grain. Nothing else changes; the amplitude map is the same, so the difference still
+shows where the picture has texture.
+
+`node bench/picture.ts` and `node bench/picture.ts --scheme 4`, five sample pictures:
+
+| | scheme 3 | scheme 4 |
+| --- | --- | --- |
+| found, 27 changes | 109/135 | 112/135 |
+| turned copies, five turns, three keys | 74/75 | 74/75 |
+| PSNR | 41.9 to 52.7 dB | 41.9 to 52.6 dB |
+| unmarked (`--unmarked 40`): found | 0/600 | 0/600 |
+| unmarked: highest score | 5.98 | 6.35 |
+| unmarked: 99 % under | 5.81 | 5.98 |
+
+The three copies gained are reduced ones read near their cut (thumbnail 512: 1 to 3 of 5;
+stretched and halved: 1 to 3; pen strokes with a crop: 4 to 5; against one lost each at "square
+cut, 400 px" and "turned 7°, 0.7"). Unmarked pictures read higher too, by about as much, and
+the detector's cuts were set on scheme 3 with 2,162 and 96,600 unmarked scores; 600 scores do
+not set new ones. Until that is measured on a large set the gain cannot be told from a cut that
+has become easier to pass, and scheme 3 stays the default. With thirty-two points to a part
+(the count changed in the source, same bench): found 118/135, turned 73/75.
+
 ## Picture mark: nothing follows a stroke (apertaluce 0.6, 2026-12-01)
 
 0.3 wrote a share of the mark onto the strokes of lines and edges; 0.4 and 0.5 added the part for

@@ -27,8 +27,8 @@ function cosineBasis(): Float64Array {
   return basis;
 }
 
-/** 64 hex digits, or `null` for a picture too small or too uniform to tell apart. */
-export function pictureFingerprint(image: RgbaImage): string | null {
+/** The picture as 64×64 brightnesses, or `null` for one too small or too uniform to tell apart. */
+function reduce(image: RgbaImage): Float64Array | null {
   const { data, width, height } = image;
   if (width < 32 || height < 32) return null;
   // Area average onto 64×64; transparent pixels read as white paper.
@@ -56,7 +56,10 @@ export function pictureFingerprint(image: RgbaImage): string | null {
   }
   // A blank or near-blank picture has no structure to fingerprint.
   if (max - min < 6) return null;
+  return reduced;
+}
 
+function hash(reduced: Float64Array): string {
   const d = cosineBasis();
   const rows = new Float64Array(KEPT * SIZE);
   for (let k = 0; k < KEPT; k++) {
@@ -83,6 +86,40 @@ export function pictureFingerprint(image: RgbaImage): string | null {
     hex += nibble.toString(16);
   }
   return hex;
+}
+
+/** 64 hex digits, or `null` for a picture too small or too uniform to tell apart. */
+export function pictureFingerprint(image: RgbaImage): string | null {
+  const reduced = reduce(image);
+  return reduced ? hash(reduced) : null;
+}
+
+/**
+ * The fingerprints of a copy set upright again, for a copy the pixel mark found mirrored or turned
+ * by quarter turns: the mark says whether the copy is a mirror image, not which of the four ways
+ * round it lies, so all four of that kind are returned (the copy as it is first, when it is not
+ * mirrored). Turning the 64×64 brightnesses stands in for turning the picture.
+ * @internal
+ */
+export function fingerprintsUpright(image: RgbaImage, mirrored: boolean, turned: boolean): string[] {
+  const reduced = reduce(image);
+  if (!reduced) return [];
+  const out: string[] = [];
+  const grid = new Float64Array(SIZE * SIZE);
+  for (const [swap, flipX, flipY] of [[0, 0, 0], [0, 1, 1], [1, 1, 0], [1, 0, 1], [0, 1, 0], [0, 0, 1], [1, 0, 0], [1, 1, 1]] as const) {
+    // A mirror image is an odd number of: axes swapped, left and right swapped, top and bottom swapped.
+    if (((swap + flipX + flipY) % 2 === 1) !== mirrored) continue;
+    if (!mirrored && !turned && swap + flipX + flipY > 0) continue;
+    for (let y = 0; y < SIZE; y++) {
+      for (let x = 0; x < SIZE; x++) {
+        const a = swap ? y : x;
+        const b = swap ? x : y;
+        grid[y * SIZE + x] = reduced[(flipY ? SIZE - 1 - b : b) * SIZE + (flipX ? SIZE - 1 - a : a)]!;
+      }
+    }
+    out.push(hash(grid));
+  }
+  return out;
 }
 
 const BITS = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
