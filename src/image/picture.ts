@@ -32,7 +32,7 @@
  */
 import { directions, oriented, project, reduce, sfc32, type Directions } from "./content.ts";
 import { exponentialSurprise, looksSurprise, readTogether, type LayerReading, type Verdict } from "./layers.ts";
-import { CUT_SCALES, detectCuts, detectLight, embedLight, lightKey, type LightKey } from "./light.ts";
+import { CUT_SCALES, detectCuts, detectLight, embedLight, lightKey, seenOf, type LightKey } from "./light.ts";
 import { sip } from "./sip.ts";
 import { turnedBack, turnOf } from "./turn.ts";
 import { derivePixelKey, detectPlacedPixelMark, embedPixelMark, TILE_CELLS, type PixelKey, type RgbaImage } from "./mark.ts";
@@ -55,6 +55,8 @@ const LIGHT_STEP = 3;
 /** Side in pixels of the square cells of the lattice for cuts, and the grey levels between its points. */
 const CUTS_CELL = 32;
 const CUTS_STEP = 3;
+/** Grey levels by which the light of a flat pixel is moved at most (./light.ts, hidden). */
+const LIGHT_QUIET = 0.75;
 /**
  * The light layer's cut, and the readings a copy's score is the highest of. One reading of a
  * frame is the length of a sum of 256 unit vectors of keyed directions, so on a picture that is
@@ -102,6 +104,12 @@ export interface PictureTune {
   cutsEase?: number;
   /** Sizes a cut is tried at. */
   scales?: number[];
+  /** Grey levels a flat part of the picture may gain or lose; 0 moves every part as far as its lattice asks. */
+  quiet?: number;
+  /** A small cell that could be moved by less than this many grey levels is left out. */
+  cutsLeast?: number;
+  /** The share of a step of brightness a pixel beside it may be moved by, and the most of it. */
+  edge?: number[];
 }
 
 export interface PictureKey {
@@ -136,7 +144,7 @@ export async function derivePictureKey(secret: Uint8Array | string, id = "k1", o
   return {
     id,
     tile: await derivePixelKey(bytes, id, 3),
-    light: { ...lightKey(random, LIGHT_CELLS, tune.step ?? LIGHT_STEP, cell ? { cell, P: 16, step: tune.cutsStep ?? CUTS_STEP } : undefined, true), bound: lattice.slice(4, 8), ...((tune.spare ?? true) ? { spare: true } : {}), ...(tune.ease === undefined ? {} : { ease: tune.ease }), ...(tune.cutsEase === undefined ? {} : { cutsEase: tune.cutsEase }) },
+    light: { ...lightKey(random, LIGHT_CELLS, tune.step ?? LIGHT_STEP, cell ? { cell, P: 16, step: tune.cutsStep ?? CUTS_STEP } : undefined, true), bound: lattice.slice(4, 8), ...((tune.spare ?? true) ? { spare: true } : {}), ...(tune.ease === undefined ? {} : { ease: tune.ease }), ...(tune.cutsEase === undefined ? {} : { cutsEase: tune.cutsEase }), ...(tune.quiet === 0 ? {} : { quiet: tune.quiet ?? LIGHT_QUIET, ...(tune.cutsLeast === undefined ? {} : { cutsLeast: tune.cutsLeast }), ...(tune.edge === undefined ? {} : { edge: [tune.edge[0]!, tune.edge[1]!] as const }) }) },
     directions: directions(binding.subarray(0, 4), LOW, BITS, TILT),
     seed: binding.slice(4, 8),
     scales: tune.scales ?? CUT_SCALES,
@@ -235,7 +243,7 @@ export interface PictureMarkResult {
   together: boolean;
   /** What each layer read by itself. */
   layers: { light: LayerReading; tile: LayerReading; cuts?: LayerReading };
-  /** Rotation of the copy in degrees and whether it is mirrored, when the tile's search found them. */
+  /** Rotation of the copy in degrees (from -180 to 180) and whether it is mirrored, when a search found them. */
   rotation?: number;
   mirrored?: boolean;
   keyId: string;
@@ -245,12 +253,14 @@ export interface PictureMarkResult {
 export function detectPictureMark(image: RgbaImage, key: PictureKey): PictureMarkResult {
   const lightOf = (score: number): LayerReading => ({ name: "light", detected: score >= LIGHT_CUT, score, cut: LIGHT_CUT, surprise: looksSurprise(score, LIGHT_LOOKS), bound: true });
   const cutsOf = (score: number): LayerReading => ({ name: "cuts", detected: score >= CUTS_CUT, score, cut: CUTS_CUT, surprise: looksSurprise(score, CUTS_LOOKS), bound: false });
-  let light = lightOf(detectLight(image, key.light, 2 * LIGHT_CUT, false).score);
+  // The copy's brightness and its summed-area table are worked out once, for all three layers.
+  const seen = seenOf(image);
+  let light = lightOf(detectLight(image, key.light, 2 * LIGHT_CUT, false, [], seen).score);
   const reduced = reduce(image);
-  const placed = detectPlacedPixelMark(image, key.tile, (way) => offsetsOf(key, reduced && oriented(reduced, way)));
+  const placed = detectPlacedPixelMark(image, key.tile, (way) => offsetsOf(key, reduced && oriented(reduced, way)), { luma: seen.y });
   const tile: LayerReading = { name: "tile", detected: placed.detected, score: placed.score, cut: placed.cut, surprise: exponentialSurprise(placed.score, placed.cut, TILE_BELOW), bound: placed.bound };
   // The lattice for cuts is what is left when the frame is gone and the grain with it: read only then.
-  let cuts = key.light.tile ? cutsOf(light.detected || tile.detected ? 0 : detectCuts(image, key.light, 2 * CUTS_CUT, key.scales)!.score) : undefined;
+  let cuts = key.light.tile ? cutsOf(light.detected || tile.detected ? 0 : detectCuts(image, key.light, 2 * CUTS_CUT, key.scales, seen)!.score) : undefined;
   const together = (): Verdict => readTogether(cuts ? [light, tile, cuts] : [light, tile]);
   let verdict = together();
   let turn: number | undefined;
@@ -260,16 +270,19 @@ export function detectPictureMark(image: RgbaImage, key: PictureKey): PictureMar
     const angle = turnOf(image);
     if (angle !== null) {
       const upright = turnedBack(image, angle);
-      const again = detectLight(upright.image, key.light, 2 * LIGHT_CUT, false, upright.frame ? [upright.frame] : []).score;
+      const set = seenOf(upright.image);
+      const again = detectLight(upright.image, key.light, 2 * LIGHT_CUT, false, upright.frame ? [upright.frame] : [], set).score;
       if (again > light.score) { light = lightOf(again); if (light.detected) turn = angle; }
       if (cuts && !light.detected) {
-        const piece = detectCuts(upright.image, key.light, 2 * CUTS_CUT, key.scales)!.score;
+        const piece = detectCuts(upright.image, key.light, 2 * CUTS_CUT, key.scales, set)!.score;
         if (piece > cuts.score) { cuts = cutsOf(piece); if (cuts.detected) turn = angle; }
       }
       verdict = together();
     }
   }
-  const rotation = placed.rotation ?? (turn === undefined ? undefined : ((turn % 360) + 360) % 360);
+  // Between -180 and 180: a copy the search places a hundredth of a degree back is not one turned by 359.99.
+  const turned = placed.rotation ?? turn;
+  const rotation = turned === undefined ? undefined : ((((turned + 180) % 360) + 360) % 360) - 180;
   return {
     ...verdict,
     layers: { light, tile, ...(cuts ? { cuts } : {}) },

@@ -7,6 +7,7 @@
  * quarter turn apart, and a turn moves both by the same angle: the gradients of the copy say by
  * how much. The copy is turned back by that and read as any other.
  */
+import { pixelKernel } from "./kernel.ts";
 import type { RgbaImage } from "./mark.ts";
 
 /** Longer side of the reduced picture the angle is measured on. */
@@ -15,6 +16,8 @@ const WORK = 640;
 const EDGE = 24;
 /** Under this many degrees the copy is upright. */
 const UPRIGHT = 0.15;
+/** Past this many pixels the script does the work: the kernel's memory, once grown, stays grown. */
+const KERNEL_MOST = 16_000_000;
 
 /**
  * The angle in degrees, within 45 either way, by which the copy's straight edges are turned from
@@ -34,24 +37,26 @@ export function turnOf(image: RgbaImage): number | null {
     }
     y[j * w + i] = sum / (by * by);
   }
-  // Edges: where, and which way the brightness climbs.
-  const xs: number[] = [], ys: number[] = [], gxs: number[] = [], gys: number[] = [];
+  // Edges: where, and which way the brightness climbs. Four numbers an edge.
+  let edges = new Float64Array(4 * 16384), count = 0;
   for (let j = 1; j < h - 1; j++) for (let i = 1; i < w - 1; i++) {
     const gx = y[j * w + i + 1]! - y[j * w + i - 1]!, gy = y[(j + 1) * w + i]! - y[(j - 1) * w + i]!;
     if (gx * gx + gy * gy < EDGE * EDGE) continue;
-    xs.push(i - w / 2); ys.push(j - h / 2); gxs.push(gx); gys.push(gy);
+    if (4 * count === edges.length) { const more = new Float64Array(2 * edges.length); more.set(edges); edges = more; }
+    edges[4 * count] = i - w / 2; edges[4 * count + 1] = j - h / 2; edges[4 * count + 2] = gx; edges[4 * count + 3] = gy;
+    count++;
   }
-  if (xs.length < 200) return null;
+  if (count < 200) return null;
   // The edges summed along rows and columns turned by an angle pile up sharpest at the copy's own.
   // Each edge is shared between the two lines it lies between: rounded to one, lines at a slope of
   // small whole numbers (2 in 5, 1 in 3) would pile up by the grid alone.
   const reach = Math.ceil(Math.hypot(w, h) / 2) + 3;
   const rows = new Float64Array(2 * reach), cols = new Float64Array(2 * reach);
-  const sharp = (angle: number): number => {
+  let sharp = (angle: number): number => {
     const c = Math.cos(angle), s = Math.sin(angle);
     rows.fill(0); cols.fill(0);
-    for (let k = 0; k < xs.length; k++) {
-      const x = xs[k]!, yy = ys[k]!, gx = gxs[k]!, gy = gys[k]!;
+    for (let k = 0; k < 4 * count; k += 4) {
+      const x = edges[k]!, yy = edges[k + 1]!, gx = edges[k + 2]!, gy = edges[k + 3]!;
       const along = gx * c + gy * s, across = -gx * s + gy * c;
       // An edge along the turned rows climbs across them.
       const row = Math.abs(across) > Math.abs(along);
@@ -63,6 +68,19 @@ export function turnOf(image: RgbaImage): number | null {
     for (let k = 0; k < rows.length; k++) sum += rows[k]! * rows[k]! + cols[k]! * cols[k]!;
     return sum;
   };
+  // The compiled kernel does the same sums in the same order, with the edges in its memory: each
+  // of their four numbers in a run of its own, and an edge of no climb at the end where their count is odd.
+  const kernel = pixelKernel();
+  if (kernel) {
+    kernel.reset();
+    const even = count + (count & 1);
+    const pEdges = kernel.alloc(32 * even), pSums = kernel.alloc(16 * rows.length);
+    if (pEdges && pSums) {
+      const runs = new Float64Array(kernel.memory.buffer, pEdges, 4 * even).fill(0);
+      for (let k = 0; k < count; k++) for (let part = 0; part < 4; part++) runs[part * even + k] = edges[4 * k + part]!;
+      sharp = (angle) => kernel.sharp(pEdges, pEdges + 8 * even, pEdges + 16 * even, pEdges + 24 * even, even, Math.cos(angle), Math.sin(angle), reach, pSums, rows.length);
+    }
+  }
   const radians = Math.PI / 180;
   let best = -1, coarse = 0;
   for (let a = -45; a < 45; a += 0.5) { const v = sharp(a * radians); if (v > best) { best = v; coarse = a; } }
@@ -92,6 +110,26 @@ export function turnedBack(image: RgbaImage, degrees: number): Upright {
   const paper = [0, 0, 0];
   for (const p of [0, w - 1, (h - 1) * w, h * w - 1]) for (let k = 0; k < 3; k++) paper[k]! += d[4 * p + k]! / 4;
   const out = new Uint8ClampedArray(width * height * 4);
+  // A picture pw x ph turned by the angle needs paper pw |c| + ph |s| wide and pw |s| + ph |c| high.
+  const ac = Math.abs(c), as = Math.abs(s), det = ac * ac - as * as;
+  let frame: Upright["frame"] = null;
+  if (Math.abs(det) > 0.2) {
+    const pw = (w * ac - h * as) / det, ph = (h * ac - w * as) / det;
+    if (pw >= 64 && ph >= 64) frame = { x0: (width - pw) / 2, y0: (height - ph) / 2, x1: (width + pw) / 2, y1: (height + ph) / 2 };
+  }
+  // The compiled kernel writes the same bytes, several times faster.
+  const kernel = w * h <= KERNEL_MOST && width * height <= KERNEL_MOST ? pixelKernel() : null;
+  if (kernel) {
+    kernel.reset();
+    const pSrc = kernel.alloc(4 * w * h + 16), pOut = kernel.alloc(4 * width * height);
+    if (pSrc && pOut) {
+      new Uint8Array(kernel.memory.buffer, pSrc, 4 * w * h).set(d);
+      const sheet = Uint8ClampedArray.of(paper[0]!, paper[1]!, paper[2]!, 255);
+      kernel.upright(pSrc, w, h, pOut, width, height, c, s, new Uint32Array(sheet.buffer)[0]!);
+      out.set(new Uint8Array(kernel.memory.buffer, pOut, out.length));
+      return { image: { data: out, width, height }, frame };
+    }
+  }
   for (let j = 0; j < height; j++) {
     const dy = j - (height - 1) / 2;
     for (let i = 0; i < width; i++) {
@@ -107,13 +145,6 @@ export function turnedBack(image: RgbaImage, degrees: number): Upright {
         out[q + k] = top * (1 - fy) + bottom * fy;
       }
     }
-  }
-  // A picture pw x ph turned by the angle needs paper pw |c| + ph |s| wide and pw |s| + ph |c| high.
-  const ac = Math.abs(c), as = Math.abs(s), det = ac * ac - as * as;
-  let frame: Upright["frame"] = null;
-  if (Math.abs(det) > 0.2) {
-    const pw = (w * ac - h * as) / det, ph = (h * ac - w * as) / det;
-    if (pw >= 64 && ph >= 64) frame = { x0: (width - pw) / 2, y0: (height - ph) / 2, x1: (width + pw) / 2, y1: (height + ph) / 2 };
   }
   return { image: { data: out, width, height }, frame };
 }

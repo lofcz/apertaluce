@@ -102,7 +102,19 @@ function freshPool() {
   for (const job of dropped) job.reject(STALE);
 }
 /** "make" gives the message and what goes with it, when a worker is free; "job" may carry priority and valid(). */
+/** With ?timing in the address, what each job waited and took is kept in window.timings. */
+const timings = new URLSearchParams(location.search).has("timing") ? (window.timings = []) : null;
 function ask(make, job = {}) {
+  if (timings) {
+    const asked = performance.now(), inner = make;
+    let sent = 0;
+    make = async () => { const begun = performance.now(); const out = await inner(); sent = performance.now(); timings.push({ op: out.message.op ?? "read", asked: Math.round(asked), waited: Math.round(begun - asked), made: Math.round(sent - begun) }); return out; };
+    const at = timings;
+    return askOf(make, job).then((out) => { at.push({ done: Math.round(performance.now()), since: Math.round(performance.now() - sent), inWorker: Math.round(out.ms ?? 0) }); return out; });
+  }
+  return askOf(make, job);
+}
+function askOf(make, job = {}) {
   return new Promise((resolve, reject) => {
     if (stopped >= POOL) return reject(new Error(LIBRARY_STOPPED));
     Object.assign(job, { id: nextCall++, make, resolve, reject });
@@ -385,15 +397,21 @@ function thumbnail(li, copy) {
 const copyVerdict = (found) => (found.detected ? [found.bound ? "found, bound" : "found", found.bound ? "bound" : "found"] : ["not found", "missed"]);
 
 /** Makes the copy of one cell and has it read. */
-async function readEntry(entry, run) {
+/** Makes the copy and shows it; false when it could not be made or is no longer asked for. */
+async function makeEntry(entry, run) {
   try {
     entry.canvas = entry.custom ? (await opened(entry.custom.blob)).canvas : await entry.make(state.markedCanvas);
-    if (run !== state.run) return;
+    if (run !== state.run) return false;
     thumbnail(entry.li, entry.canvas);
+    return true;
   } catch (error) {
     if (run === state.run) reading(entry.li, "could not be made", "missed");
-    return;
+    return false;
   }
+}
+const readEntry = async (entry, run) => (await makeEntry(entry, run)) && readMade(entry, run);
+/** Has a copy that was made read by a worker, and says what was found. */
+async function readMade(entry, run) {
   try {
     const secret = state.secret;
     const found = entry.custom?.found ?? (await ask(() => readMessage(pixelsOf(entry.canvas), secret), { priority: 2, valid: () => run === state.run }));
@@ -417,11 +435,8 @@ async function readCopies(run, lines) {
   const { width, height } = state.original;
   state.markedCanvas = canvasOf(width, height);
   state.markedCanvas.getContext("2d").putImageData(new ImageData(state.marked.slice(), width, height), 0, 0);
-  // The copies are made one after another; the reading of each waits in line for a worker.
-  for (const entry of state.entries) {
-    await readEntry(entry, run);
-    if (run !== state.run) return;
-  }
+  // Each copy is read as soon as it is made, by whichever worker is free; none waits for another.
+  await Promise.all(state.entries.map(async (entry) => (await makeEntry(entry, run)) && readMade(entry, run)));
 }
 function readSilent(run, lines) {
   const { width, height } = state.original;
@@ -467,9 +482,17 @@ function markedCopy(item, priority, pixels) {
       const copy = from.data.slice();
       return { message: { op: "mark", width, height, buffer: copy.buffer, secret }, transfer: [copy.buffer] };
     }, job);
-    const canvas = canvasOf(width, height);
-    paint(canvas, new Uint8ClampedArray(out.buffer), width, height);
-    return { blob: await blobOf(canvas), width, height, psnr: out.psnr, ms: out.ms, differ: out.differ, worst: out.worst };
+    // The pixels are shown as they come; the PNG is made when it is first wanted (a download, the
+    // editor, the zip), or once the picture is no longer the one looked at, and the pixels let go then.
+    const made = { pixels: new Uint8ClampedArray(out.buffer), png: null, width, height, psnr: out.psnr, ms: out.ms, differ: out.differ, worst: out.worst };
+    made.blob = () =>
+      (made.png ??= (async () => {
+        const canvas = canvasOf(width, height);
+        paint(canvas, made.pixels, width, height);
+        return blobOf(canvas);
+      })());
+    if (state.current !== item) await letGo(made);
+    return made;
   })();
   const record = { job, promise };
   item.made = record;
@@ -486,10 +509,17 @@ function markedCopy(item, priority, pixels) {
   return promise;
 }
 
+/** Keeps a marked copy as its PNG alone. */
+async function letGo(made) {
+  await made.blob();
+  made.pixels = null;
+}
 /** Shows a picture of the tray: its original, and its marked copy as soon as there is one. */
 async function select(item) {
   const run = ++state.run;
+  const last = state.current;
   state.current = item;
+  if (last && last !== item) last.made?.promise.then((made) => state.current !== last && letGo(made)).catch(() => {});
   for (const other of items) other.button?.setAttribute("aria-pressed", String(other === item));
   el("change").disabled = el("download").disabled = true;
   busy.hidden = false;
@@ -518,7 +548,7 @@ async function select(item) {
   try {
     made = await markedCopy(item, 3, got);
     if (run !== state.run) return;
-    state.marked = pixelsOf((await opened(made.blob)).canvas).data;
+    state.marked = made.pixels ?? pixelsOf((await opened(await made.blob())).canvas).data;
   } catch (error) {
     if (run !== state.run || error === STALE) return;
     busy.textContent = "This picture could not be marked: " + error.message;
@@ -711,7 +741,7 @@ el("remove-own").addEventListener("click", () => {
 el("download").addEventListener("click", async () => {
   const item = state.current;
   if (!item?.made) return;
-  download((await item.made.promise).blob, item.name + ".marked.png");
+  download(await (await item.made.promise).blob(), item.name + ".marked.png");
 });
 el("download-all").addEventListener("click", async () => {
   const button = el("download-all");
@@ -724,7 +754,7 @@ el("download-all").addEventListener("click", async () => {
       let name = item.name + ".marked.png";
       for (let n = 2; names.has(name); n++) name = item.name + " " + n + ".marked.png";
       names.add(name);
-      files.push({ name, bytes: new Uint8Array(await made.blob.arrayBuffer()) });
+      files.push({ name, bytes: new Uint8Array(await (await made.blob()).arrayBuffer()) });
     } catch (error) {
       // A picture that could not be marked is left out; its thumbnail says so.
     }
@@ -734,7 +764,7 @@ el("download-all").addEventListener("click", async () => {
 });
 el("change").addEventListener("click", async () => {
   const item = state.current;
-  if (item?.made) edit((await item.made.promise).blob, "the marked copy");
+  if (item?.made) edit(await (await item.made.promise).blob(), "the marked copy");
 });
 
 // ── The editor ───────────────────────────────────────────────────────────────

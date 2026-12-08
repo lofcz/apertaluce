@@ -1,5 +1,85 @@
 # Measured
 
+## The light follows what the picture hides; the detector several times faster (2026-12-08)
+
+The light of the section below was visible. On flat colour (a clear sky in a drawing, a panel of
+a page, the paper around a line of text) the two lattices wrote soft patches of up to four grey
+levels, and rounding to whole levels gave each patch an edge. Two changes to the marking, none to
+the format: a copy marked before reads as it did, and the detector is the same.
+
+- **What a pixel hides.** Each pixel may be moved by 0.75 of a grey level, and beside a step of
+  brightness by a quarter of that step more, 6 levels at most (the strongest step among the pixel
+  and its eight neighbours). The change at a pixel is a smooth field, held to between -1 and 1,
+  times that. A cell goes as far towards its lattice point as its pixels allow: all the way on a
+  line of text or in texture, part of the way on a clear sky.
+- **No plateaus.** The change is diffused (Floyd and Steinberg's weights): a part of a level
+  becomes scattered single levels and moves the mean by that part, where rounding gave nothing up
+  to half a level and a plateau from there on.
+
+Why 0.75: two neighbouring flat patches then differ by a level and a half at most, about half a
+unit of CIE lightness at any brightness (derived: L* changes by 0.30 to 0.44 per level between
+levels 225 and 50), under the one unit usually taken as just noticeable for patches side by side
+with a sharp border, and these have none.
+
+What is measured: the change of luma averaged over 12 × 12 pixels, wherever the picture steps
+by under half a level a pixel over 24 × 24 and is not paper white (`bench/picture.ts` prints
+it). On the 143 of 159 screenshots that have such parts: root mean square 0.54 to 0.60 levels
+(medians of fifteen processes), 99th percentile 0.99 to 1.10, the worst place of any picture
+2.69. On 11 pictures (the five samples and six of the screenshots) the same three figures were
+1.51, 3.48 and 6.38 before and are 0.60, 1.09 and 1.73 now. At five times the contrast the sky of the diagram sample shows patches before and
+none after; the author looked, nobody else has.
+
+The same bench as below, `node bench/picture.ts --stack`, 159 screenshots of 800×500:
+
+| change to the copy | found before | found | bound before | bound | read by |
+| --- | --- | --- | --- | --- | --- |
+| square cut from the middle, 400 px, jpeg 80 | 159/159 | 154/159 | 0/159 | 0/159 | tile 111, cuts 38, together 5 |
+| half cut out, then half size, jpeg 80 | 120/159 | 38/159 | 0/159 | 0/159 | cuts 38 |
+| in a page 0.66 as a canvas draws it, png | 159/159 | 159/159 | 158/159 | 155/159 | light 155, tile 155 |
+| ten pen strokes, 70 % crop, mirrored | 122/159 | 125/159 | 0/159 | 0/159 | tile 125 |
+| the other 23 changes | each as before | | | | |
+| all | 4,214/4,293 | 4,131/4,293 | 3,496/4,293 | 3,494/4,293 | light 3,493, tile 2,351, cuts 76, together 5 |
+
+- What was given up: a piece of a flat page that was cut out, halved and saved as JPEG. It was
+  read by the lattice for cuts alone, and on flat colour that lattice was the patches. Where the
+  picture has texture it reads as before (a test in `test/marks.test.ts`).
+- The change made to one picture, added to another: found 318 of 318, bound 1 of 318, as before.
+  Unmarked, as they are, in a page and at half size, two keys: none found in 954 readings,
+  highest score 3.63.
+- PSNR: 41.7 to 45.7 dB, median 42.7, on the 159 (before: 40.5 to 45.5, median 42.5). The
+  change did not get smaller; it moved from flat colour to edges and texture.
+- What was tried on the way, on 54 screenshots (`--tune`): flat colour capped at 0.75 with no
+  more beside edges found 1,387 of 1,458 and 4 of 54 of the halved pieces; with the edges as
+  they are now, 12 of those 54. A lattice of half the step for flat cells, read at the second
+  harmonic, read thumbnails worse (7 of 11 found against 9) and was left out.
+- These tables were run before the field's solver was given a scaling of its own and a start
+  from the last field; on 11 pictures and 16 copies of each the readings are the same to a tenth.
+
+### Time
+
+The detector reads what it read: on 11 pictures and 16 copies of each, every score within one
+millionth and every verdict the same as before the work, with the kernel and without it. Marking
+is no faster: what the masks cost, a quicker solver gave back. The detector's long
+loops are in the compiled kernel now (the lattice for cuts, the transforms, the search of the
+tile's grid, the setting upright); one table of brightness sums is made per picture and shared;
+the script path is about a seventh faster on its own.
+
+One core of a laptop, node 26, one process:
+
+| | before | now |
+| --- | --- | --- |
+| 1248×832 unmarked (every search runs to its end) | 4,650 ms | 727 to 788 ms |
+| 1248×832 piece cut out | 1,747 ms | 256 to 272 ms |
+| 1248×832 marked, as it is | 158 ms | 57 to 81 ms |
+| 800×500 unmarked | 1,792 ms | 289 to 312 ms |
+| marking 1248×832 | about 200 ms | 262 to 283 ms |
+| marking 800×500 | 126 to 194 ms | 112 to 218 ms |
+
+The demo page, headless Chromium on the same laptop, first sample: all eight copies and both
+silent checks read 2.2 to 2.5 s after the page is asked for, against 8.2 s; four pictures checked
+at once in 0.9 to 1.1 s against 3.4 s. Part of that was the page itself, which read the copies one after
+another.
+
 ## The picture mark: layers of different kinds, read together (2026-12-07)
 
 `derivePictureKey`, `embedPictureMark`, `detectPictureMark`. One picture carries three marks that
@@ -97,8 +177,9 @@ third of the 477 of a later section), fifteen processes with `--shard`.
 - What it does to the picture: 40.2 to 45.1 dB on the five (the tile alone: 41.9 to 52.7), and
   40.5 to 45.5 dB, median 42.5, on the 159 (the two layers before: 41.0 to 48.3, median 44.5;
   the tile alone: about 53). The level of room on white counts in that figure and is the same
-  all over. The change of the light is smooth, without grain: at sixteen times it shows as soft
-  patches of 32 to 50 pixels where the picture has content, and as nothing on paper white.
+  all over. The change of the light was smooth, without grain: at sixteen times it showed as soft
+  patches of 32 to 50 pixels where the picture has content, flat colour included, and those
+  patches could be seen on flat colour (the section above is what was done about it).
   Nobody but the author has compared marked and plain pictures, and not under controlled
   conditions.
 - Time, 800×500, script, one core of a laptop with other work running beside it, three

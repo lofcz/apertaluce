@@ -29,7 +29,7 @@ const key = await derivePixelKey("bench-key-0123456789abcdef0123456789abcdef", "
 const tune: Record<string, number | boolean | number[]> = {};
 for (const part of (args.tune ?? "").split(",").filter(Boolean)) {
   const [name, value] = part.split("=") as [string, string];
-  tune[name] = name === "spare" ? value !== "0" : name === "scales" ? value.split("/").map(Number) : Number(value);
+  tune[name] = name === "spare" ? value !== "0" : name === "scales" || name === "edge" ? value.split("/").map(Number) : Number(value);
 }
 
 /** What is under test, for one secret: the tile alone, or (--stack) the picture mark. */
@@ -72,6 +72,29 @@ function saved(image: RgbaImage, format: "jpg" | "webp", quality: number): RgbaI
   const file = magick(["-size", image.width + "x" + image.height, "-depth", "8", "rgba:-", "-quality", String(quality), format + ":-"], image.data);
   const raw = magick([format + ":-", "-depth", "8", "rgba:-"], file);
   return { data: new Uint8ClampedArray(raw.buffer.slice(raw.byteOffset, raw.byteOffset + image.width * image.height * 4)), width: image.width, height: image.height };
+}
+
+/**
+ * What an eye finds first of a mark: a slow change of brightness where the picture is flat. The
+ * change of luma averaged over 12 x 12 pixels, at every third pixel around which the picture steps
+ * by under half a grey level a pixel (over 24 x 24) and is not paper white (which the mark lowers
+ * by one level all over, and no eye finds that).
+ */
+function slowChange(plain: RgbaImage, copy: RgbaImage): { share: number; rms: number; p99: number; max: number } {
+  const W = plain.width, H = plain.height;
+  const lumaOf = (i: RgbaImage): Float32Array => { const o = new Float32Array(W * H); for (let k = 0, p = 0; k < o.length; k++, p += 4) o[k] = 0.299 * i.data[p]! + 0.587 * i.data[p + 1]! + 0.114 * i.data[p + 2]!; return o; };
+  const table = (v: Float32Array): Float64Array => { const s = new Float64Array((W + 1) * (H + 1)); for (let j = 0; j < H; j++) { let row = 0; for (let i = 0; i < W; i++) { row += v[j * W + i]!; s[(j + 1) * (W + 1) + i + 1] = s[j * (W + 1) + i + 1]! + row; } } return s; };
+  const box = (s: Float64Array, x: number, y: number, r: number): number => { const x0 = Math.max(0, x - r), x1 = Math.min(W, x + r), y0 = Math.max(0, y - r), y1 = Math.min(H, y + r); return (s[y1 * (W + 1) + x1]! - s[y1 * (W + 1) + x0]! - s[y0 * (W + 1) + x1]! + s[y0 * (W + 1) + x0]!) / ((x1 - x0) * (y1 - y0)); };
+  const before = lumaOf(plain), after = lumaOf(copy);
+  const steps = new Float32Array(W * H), change = new Float32Array(W * H);
+  for (let j = 1; j < H - 1; j++) for (let i = 1; i < W - 1; i++) { const p = j * W + i; steps[p] = Math.min(8, (Math.abs(before[p + 1]! - before[p - 1]!) + Math.abs(before[p + W]! - before[p - W]!)) / 2); }
+  for (let p = 0; p < W * H; p++) change[p] = after[p]! - before[p]!;
+  const ss = table(steps), cs = table(change), os = table(before);
+  const slow: number[] = [];
+  for (let j = 6; j < H - 6; j += 3) for (let i = 6; i < W - 6; i += 3) if (box(ss, i, j, 12) < 0.5 && box(os, i, j, 6) < 253.5) slow.push(Math.abs(box(cs, i, j, 6)));
+  if (!slow.length) return { share: 0, rms: 0, p99: 0, max: 0 };
+  slow.sort((a, b) => a - b);
+  return { share: (9 * slow.length) / (W * H), rms: Math.sqrt(slow.reduce((p, q) => p + q * q, 0) / slow.length), p99: slow[Math.floor(slow.length * 0.99)]!, max: slow.at(-1)! };
 }
 
 const blank = (width: number, height: number, grey = 255): RgbaImage => ({ data: new Uint8ClampedArray(width * height * 4).fill(grey), width, height });
@@ -297,7 +320,7 @@ const changes: Record<string, (marked: RgbaImage) => RgbaImage> = {
 const [shard, shards] = (args.shard ?? "0/1").split("/").map(Number) as [number, number];
 const files = walk(args.dir!, /\.(png|jpe?g|webp)$/i).filter((file) => !/\.thumb\./.test(file)).filter((_, index) => index % shards === shard);
 /** What --json writes: counts per change and every unmarked score, for adding up over shards. */
-const report = { scheme: args.stack ? "stack" : scheme, pictures: files.length, psnr: [] as number[], changes: {} as Record<string, { found: number; bound: number; tried: number; scores: number[]; by: Record<string, number>; layers?: number[][] }>, misbound: 0, unrecorded: { found: 0, bound: 0, tried: 0 }, transplant: { found: 0, bound: 0, tried: 0 }, unmarked: { found: 0, scores: [] as number[] } as { found: number; scores: number[]; layers?: number[][] }, turned: {} as Record<string, { found: number; tried: number }> };
+const report = { scheme: args.stack ? "stack" : scheme, pictures: files.length, psnr: [] as number[], flat: [] as Array<{ share: number; rms: number; p99: number; max: number }>, changes: {} as Record<string, { found: number; bound: number; tried: number; scores: number[]; by: Record<string, number>; layers?: number[][] }>, misbound: 0, unrecorded: { found: 0, bound: 0, tried: 0 }, transplant: { found: 0, bound: 0, tried: 0 }, unmarked: { found: 0, scores: [] as number[] } as { found: number; scores: number[]; layers?: number[][] }, turned: {} as Record<string, { found: number; tried: number }> };
 if (!files.length) throw new Error("no pictures under " + args.dir);
 const pictures = files.map((file) => {
   const picture = load(file);
@@ -313,8 +336,13 @@ const marked = (args.unmarked ? [] : pictures).map(({ name, plain }) => {
   const record = args.stack ? null : pixelMarkRecord(copy, key);
   if (!args.stack && !record) throw new Error(name + " has no fingerprint");
   report.psnr.push(psnr);
+  report.flat.push(slowChange(plain, copy));
   return { name, plain, copy, psnr, record: record && { ...record, name } };
 });
+if (marked.length) {
+  const flat = report.flat.filter((f) => f.share > 0.02);
+  if (flat.length) console.log("Slow change on flat parts, grey levels (" + flat.length + " pictures with any): median rms " + median(flat.map((f) => f.rms)).toFixed(2) + ", median 99th percentile " + median(flat.map((f) => f.p99)).toFixed(2) + ", worst " + Math.max(...flat.map((f) => f.max)).toFixed(2));
+}
 if (marked.length && marked.length <= 12) console.log("PSNR of the mark, dB: " + marked.map((m) => m.name + " " + m.psnr.toFixed(1)).join(", "));
 else if (marked.length) console.log("PSNR of the mark, dB: median " + median(report.psnr).toFixed(1) + ", lowest " + Math.min(...report.psnr).toFixed(1));
 const records = marked.flatMap((m) => (m.record ? [m.record] : [])) as Array<PixelMarkRecord & { name: string }>;

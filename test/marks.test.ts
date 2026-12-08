@@ -415,11 +415,25 @@ test("the picture mark: a small piece is read by the lattice for cuts; a turned 
     lowest = Math.min(lowest, sum / 256);
   }
   assert(lowest > 253.5, `white paper keeps its white (the darkest patch of it is ${lowest.toFixed(2)})`);
-  // A piece at a quarter of the size: no frame, and the grain is gone.
-  const cut = detectPictureMark(blockMeans(piece(marked, 70, 38, 480, 360), 4), key);
+  // Flat colour is moved by a part of a level at most, and slowly: no patch of a flat panel is a level and a half off.
+  let most = 0;
+  for (let y = 60; y < 460 - 16; y += 16) for (const x of [154, 170]) {
+    let sum = 0;
+    for (let v = 0; v < 16; v++) for (let u = 0; u < 16; u++) sum += marked.data[4 * ((y + v) * 640 + x + u) + 1]! - plain.data[4 * ((y + v) * 640 + x + u) + 1]!;
+    most = Math.max(most, Math.abs(sum / 256));
+  }
+  assert(most < 1.5, `a flat panel keeps its colour (the patch moved most is ${most.toFixed(2)} levels off)`);
+  // A piece of a busy picture at a quarter of the size: no frame, and the grain is gone. (A page of flat
+  // colour hides too little light for this; its pieces are read by the grain, at the size they were cut.)
+  const busy = picture(640, 480);
+  const busyMarked: RgbaImage = { data: busy.data.slice(), width: busy.width, height: busy.height };
+  embedPictureMark(busyMarked, key);
+  const cut = detectPictureMark(blockMeans(piece(busyMarked, 70, 38, 480, 360), 4), key);
   assert(cut.detected && cut.layers.cuts?.detected, `a piece at a quarter of the size is read by the lattice for cuts (${cut.layers.cuts?.score.toFixed(1)}; tile ${cut.layers.tile.score.toFixed(1)})`);
   assert.equal(cut.bound, false);
-  assert.equal(detectPictureMark(blockMeans(piece(plain, 70, 38, 480, 360), 4), key).detected, false);
+  assert.equal(detectPictureMark(blockMeans(piece(busy, 70, 38, 480, 360), 4), key).detected, false);
+  const whole = detectPictureMark(piece(marked, 70, 38, 480, 360), key);
+  assert(whole.detected && !whole.bound, `a piece of the page at its own size is read by the grain (${whole.layers.tile.score.toFixed(1)})`);
   // Half size and turned by 7 degrees: set upright by its own lines, read and bound by the light.
   const turned = detectPictureMark(turnedBy(blockMeans(marked, 2), 7), key);
   assert(turned.detected && turned.bound && turned.layers.light.detected, `a small turned copy is read by the light (${turned.layers.light.score.toFixed(1)})`);

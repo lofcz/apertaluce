@@ -24,8 +24,8 @@
  * ./record.ts ties a found mark to the picture it was put in. The mark carries one bit
  * (ours / not ours) per key.
  */
-import { fft2d, toComplex } from "../fft.ts";
-import { pixelKernel } from "./kernel.ts";
+import { fft2d, fftPlan, toComplex } from "../fft.ts";
+import { pixelKernel, type PixelKernel } from "./kernel.ts";
 
 export interface RgbaImage {
   data: Uint8Array | Uint8ClampedArray;
@@ -780,16 +780,31 @@ interface Whitened {
   height: number;
 }
 
-/** Luminance, reduced by an integer factor, high-passed and normalised by local contrast. */
-function whiten(image: RgbaImage, maxShort: number): Whitened & { factor: number } {
-  const full = luminance(image);
-  const factor = Math.max(1, Math.floor(Math.min(image.width, image.height) / maxShort));
+/** The whole factor a picture is reduced by to bring its shorter side to maxShort or under. */
+const factorFor = (image: RgbaImage, maxShort: number): number => Math.max(1, Math.floor(Math.min(image.width, image.height) / maxShort));
+
+/** Luminance, reduced by an integer factor, high-passed and normalised by local contrast. full: the picture's luminance, when the caller has it. */
+function whiten(image: RgbaImage, maxShort: number, full: Float32Array = luminance(image)): Whitened & { factor: number } {
+  const factor = factorFor(image, maxShort);
   let width = image.width;
   let height = image.height;
-  let y = full;
   if (factor > 1) {
     width = Math.floor(image.width / factor);
     height = Math.floor(image.height / factor);
+  }
+  // The compiled kernel does it all, and keeps what it made for the folds to come.
+  const kernel = image.width * image.height <= KERNEL_WHITEN ? pixelKernel() : null;
+  if (kernel) {
+    const at = lodge(kernel, full), to = at ? kernel.alloc(4 * width * height) : 0;
+    if (at && to && to + 4 * width * height <= KERNEL_ROOM && kernel.whiten(at, image.width, image.height, factor, to)) {
+      const values = new Float32Array(width * height);
+      values.set(new Float32Array(kernel.memory.buffer, to, values.length));
+      lodgings.set(values, { epoch: kernel.epoch(), at: to });
+      return { values, width, height, factor };
+    }
+  }
+  let y = full;
+  if (factor > 1) {
     y = new Float32Array(width * height);
     const area = factor * factor;
     for (let py = 0; py < height; py++) {
@@ -850,6 +865,8 @@ interface BandPlan {
   /** conj(key spectrum) at those bins. */
   keyRe: Float64Array;
   keyIm: Float64Array;
+  /** The highest frequency along either axis among the bins. */
+  reach: number;
 }
 
 const bandPlans = new WeakMap<PixelKey, Map<number, BandPlan>>();
@@ -891,6 +908,7 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
     ends: edges.map((edge) => bins.filter((b) => b.r <= edge).length).filter((end, at, all) => end > 0 && end !== all[at - 1]),
     keyRe: new Float64Array(bins.length),
     keyIm: new Float64Array(bins.length),
+    reach: bins.reduce((most, b) => Math.max(most, Math.abs(b.fu), Math.abs(b.fv)), 0),
   };
   // A fold bin gathers the pixels of one cell, so what it holds sits half a cell further on than
   // the tile sample of that cell. Half a cell is a sixth of a wave at the fine end of the band:
@@ -913,6 +931,95 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
 }
 
 /**
+ * The length of (a, b), both finite, as Math.hypot works it out in V8: each over the greater, the
+ * root of the sum of their squares, times the greater. Written out because the builtin, which takes
+ * any number of arguments, is many times slower, and because the kernel has to work it out the same way.
+ */
+function length2(a: number, b: number): number {
+  a = Math.abs(a); b = Math.abs(b);
+  const most = a > b ? a : b;
+  if (most === 0) return 0;
+  a /= most; b /= most;
+  return Math.sqrt(a * a + b * b) * most;
+}
+
+/**
+ * The detector's use of the compiled kernel (native/kernel.c). What the kernel reads (a whitened
+ * picture, a plan's tables) is put in its memory once and found again by the epoch it was put
+ * there in: when the memory has been given up since, by this detector or by another user of the
+ * kernel, it is put there again.
+ */
+interface Lodged { epoch: number; at: number }
+const lodgings = new WeakMap<object, Lodged>();
+/** Bytes of the kernel's memory the detector lodges things in at most. */
+const KERNEL_ROOM = 1 << 29;
+/** The kernel whitens pictures of this many pixels at most: it works in five times their room. */
+const KERNEL_WHITEN = 4_000_000;
+/** The epoch in which something found no room: the next detection that asks for room gives the memory up first. */
+let crowded = -1;
+
+/** Where a copy of `values` lies in the kernel's memory, put there now if it is not there: 0 when there is no room. Views of the memory made before may be detached. */
+function lodge(kernel: PixelKernel, values: Float32Array | Float64Array | Int32Array | Uint32Array): number {
+  const epoch = kernel.epoch();
+  const known = lodgings.get(values);
+  if (known && known.epoch === epoch) return known.at;
+  const at = kernel.alloc(values.byteLength);
+  // A detection begins in fresh memory; whoever lodges without one is not given the whole of it.
+  if (!at || at + values.byteLength > KERNEL_ROOM) { crowded = epoch; return 0; }
+  new Uint8Array(kernel.memory.buffer, at, values.byteLength).set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength));
+  lodgings.set(values, { epoch, at });
+  return at;
+}
+
+/** The turns of a transform of n values as the kernel takes them: for k under n / 2, (wr, wr) and (-wi, wi). */
+const kernelTurns = new Map<number, Float64Array>();
+function turnsFor(n: number, inverse: boolean): Float64Array {
+  let turns = kernelTurns.get(inverse ? -n : n);
+  if (!turns) {
+    const { cos, sin } = fftPlan(n);
+    turns = new Float64Array(2 * n);
+    for (let k = 0; k < n >> 1; k++) {
+      const wi = inverse ? sin[k]! : -sin[k]!;
+      turns[4 * k] = cos[k]!; turns[4 * k + 1] = cos[k]!; turns[4 * k + 2] = -wi; turns[4 * k + 3] = wi;
+    }
+    kernelTurns.set(inverse ? -n : n, turns);
+  }
+  return turns;
+}
+
+/** The kernel and the room a scratch has in its memory (made now if the memory was given up since), or null: no kernel, or no room. */
+function roomOf(scratch: FoldScratch): { kernel: PixelKernel; room: NonNullable<FoldScratch["room"]> } | null {
+  const kernel = pixelKernel();
+  if (!kernel) return null;
+  if (!scratch.room || scratch.room.epoch !== kernel.epoch()) {
+    // Whoever gave the memory up has done with it. Where something found no room since, this detection starts in it afresh.
+    if (scratch.room || crowded === kernel.epoch()) kernel.reset();
+    const cells = 128 * 128;
+    const room = { epoch: kernel.epoch(), acc: kernel.alloc(8 * cells), count: kernel.alloc(4 * cells), grid: kernel.alloc(16 * cells), bins: kernel.alloc(4 * scratch.colBin.length), re: kernel.alloc(8 * cells), im: kernel.alloc(8 * cells), peak: 0 };
+    if (!room.acc || !room.count || !room.grid || !room.bins || !room.re || !room.im) return null;
+    scratch.room = room;
+  }
+  return { kernel, room: scratch.room };
+}
+
+/** crossSpectrum in the kernel: the fold, the transform and the product with the key, the same numbers as the script's. False when it could not be done there. */
+function crossInKernel(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number, scratch: FoldScratch): boolean {
+  if (w.values.length > KERNEL_MAX_PIXELS || w.width > scratch.colBin.length) return false;
+  const held = roomOf(scratch);
+  if (!held) return false;
+  const { kernel, room } = held;
+  const values = lodge(kernel, w.values), index = lodge(kernel, plan.index), keyRe = lodge(kernel, plan.keyRe), keyIm = lodge(kernel, plan.keyIm), turns = lodge(kernel, turnsFor(n, false)), rev = lodge(kernel, fftPlan(n).rev);
+  if (!values || !index || !keyRe || !keyIm || !turns || !rev) return false;
+  const bins = plan.index.length;
+  kernel.fold(values, w.width, w.height, fu[0], fu[1], fv[0], fv[1], n, room.acc, room.count, room.grid, room.bins);
+  kernel.fft2(room.grid, n, 0, turns, rev);
+  kernel.cross(room.grid, index, keyRe, keyIm, bins, room.re, room.im);
+  scratch.re.set(new Float64Array(kernel.memory.buffer, room.re, bins));
+  scratch.im.set(new Float64Array(kernel.memory.buffer, room.im, bins));
+  return true;
+}
+
+/**
  * Folds `w` along the tile axes `fu`, `fv` (cycles per pixel of the whitened
  * image; an upright grid of period p is [1/p, 0], [0, 1/p]) into an n×n grid
  * and returns its whitened cross-spectrum with the key at the plan's bins:
@@ -920,6 +1027,7 @@ function bandPlan(key: PixelKey, n: number): BandPlan {
  * picture's own coloured spectrum cannot dominate the sum.
  */
 function crossSpectrum(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number, scratch: FoldScratch): void {
+  if (crossInKernel(w, plan, fu, fv, n, scratch)) return;
   const { acc, count, grid, re, im } = scratch;
   acc.fill(0, 0, n * n);
   count.fill(0, 0, n * n);
@@ -965,7 +1073,7 @@ function crossSpectrum(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number,
     const i = plan.index[k]!;
     const fr = grid[2 * i]!;
     const fi = grid[2 * i + 1]!;
-    const norm = 1 / (Math.hypot(fr, fi) + 1e-12);
+    const norm = 1 / (length2(fr, fi) + 1e-12);
     re[k] = (fr * plan.keyRe[k]! - fi * plan.keyIm[k]!) * norm;
     im[k] = (fr * plan.keyIm[k]! + fi * plan.keyRe[k]!) * norm;
   }
@@ -985,6 +1093,8 @@ interface FoldScratch {
   polishRe: Float64Array;
   polishIm: Float64Array;
   colBin: Int32Array;
+  /** Where the kernel has its own room for this scratch (see roomOf): the fold's bins, the grid, the cross-spectrum, and the large grid of peakSpectrum once it was asked for. */
+  room?: { epoch: number; acc: number; count: number; grid: number; bins: number; re: number; im: number; peak: number };
 }
 
 function foldScratch(width: number): FoldScratch {
@@ -1013,26 +1123,46 @@ function foldScratch(width: number): FoldScratch {
  * all shifts follows from the band's energy.
  */
 function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number, cx = 0, cy = 0): FoldPeak {
-  const { re, im } = scratch;
+  const { re, im, sums, energies } = scratch;
+  const { fu, fv } = plan;
+  const bins = plan.index.length;
   let best = -Infinity;
   let bestShift: [number, number] = [0, 0];
+  // Running sums over the bins in order; a range is a difference of two of them. The energy is the same at every shift.
+  let energy = 0;
+  sums[0] = energies[0] = 0;
+  for (let k = 0; k < bins; k++) {
+    energy += re[k]! * re[k]! + im[k]! * im[k]!;
+    energies[k + 1] = energy;
+  }
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
-      // Running sums over the bins in order; a range is a difference of two of them.
-      const sums = scratch.sums;
-      const energies = scratch.energies;
       let sum = 0;
-      let energy = 0;
-      sums[0] = energies[0] = 0;
-      for (let k = 0; k < plan.index.length; k++) {
-        if (dx === 0 && dy === 0 && cx === 0 && cy === 0) sum += re[k]!;
-        else {
-          const angle = (2 * Math.PI * (plan.fu[k]! * (dx + cx) + plan.fv[k]! * (dy + cy))) / n;
-          sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
+      // The shift in 512ths of the grid: whole when the tile's offset is a whole number of cells, as the picture mark's is.
+      const qx = ((dx + cx) * 512) / n, qy = ((dy + cy) * 512) / n;
+      if (dx === 0 && dy === 0 && cx === 0 && cy === 0) {
+        for (let k = 0; k < bins; k++) { sum += re[k]!; sums[k + 1] = sum; }
+      } else if (Number.isInteger(qx) && Number.isInteger(qy) && plan.reach * (Math.abs(qx) + Math.abs(qy)) < TURNS) {
+        // A bin's turn is then (2 pi q) / 512 for a whole q, the very number the sum below works
+        // out, and its cos and sin are kept from the first time they were asked for: there are
+        // not many such q, and every picture and every offset asks for the same ones.
+        const turns = (turnsKept ??= new Float64Array(4 * TURNS).fill(Number.NaN));
+        for (let k = 0; k < bins; k++) {
+          const q = fu[k]! * qx + fv[k]! * qy, at = 2 * (q + TURNS);
+          let cos = turns[at]!;
+          if (cos !== cos) {
+            const angle = (2 * Math.PI * q) / 512;
+            turns[at] = cos = Math.cos(angle); turns[at + 1] = Math.sin(angle);
+          }
+          sum += re[k]! * cos - im[k]! * turns[at + 1]!;
+          sums[k + 1] = sum;
         }
-        energy += re[k]! * re[k]! + im[k]! * im[k]!;
-        sums[k + 1] = sum;
-        energies[k + 1] = energy;
+      } else {
+        for (let k = 0; k < bins; k++) {
+          const angle = (2 * Math.PI * (fu[k]! * (dx + cx) + fv[k]! * (dy + cy))) / n;
+          sum += re[k]! * Math.cos(angle) - im[k]! * Math.sin(angle);
+          sums[k + 1] = sum;
+        }
       }
       for (const [from, to] of plan.ranges) {
         const score = (sums[to]! - sums[from]!) / Math.sqrt(energies[to]! - energies[from]! + 1e-30);
@@ -1043,9 +1173,12 @@ function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number, cx = 0, 
   return { score: best, shift: bestShift };
 }
 
+/** How far either side of nought the whole turns of scoreNearZero are kept (in 512ths of a turn), and their cos and sin in pairs, made when first asked for. */
+const TURNS = 1 << 16;
+let turnsKept: Float64Array | undefined;
+
 /** Score over every cyclic shift: the copy lost its frame (crop, screen capture). */
 function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: number, halfTurn: boolean): FoldPeak {
-  const { surface } = scratch;
   let { re, im } = scratch;
   if (halfTurn) {
     // The tile turned by a half-turn has the conjugate spectrum: fold · key instead of fold · conj(key).
@@ -1067,6 +1200,11 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
   let bestShift: [number, number] = [0, 0];
   let bestRange: [number, number] = [0, 0];
   const ranges = bands >= plan.ends.length ? plan.ranges : plan.ranges.slice(0, bands);
+  // With the kernel the surface is laid out in its memory (where crossSpectrum had its grid) and transformed there.
+  const held = roomOf(scratch);
+  const turns = held ? lodge(held.kernel, turnsFor(n, true)) : 0, rev = held ? lodge(held.kernel, fftPlan(n).rev) : 0;
+  const compiled = held && turns && rev ? held : null;
+  const surface = compiled ? new Float64Array(compiled.kernel.memory.buffer, compiled.room.grid, 2 * n * n) : scratch.surface;
   for (const [from, end] of ranges) {
     surface.fill(0, 0, 2 * n * n);
     let energy = 0;
@@ -1075,7 +1213,8 @@ function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: 
       surface[2 * plan.index[k]! + 1] = im[k]!;
       energy += re[k]! * re[k]! + im[k]! * im[k]!;
     }
-    fft2d(surface.subarray(0, 2 * n * n), n, true);
+    if (compiled) compiled.kernel.fft2(compiled.room.grid, n, 1, turns, rev);
+    else fft2d(surface.subarray(0, 2 * n * n), n, true);
     // The inverse transform divides by n²; a surface of unit-variance noise has spread sqrt(energy) / n².
     const spread = Math.sqrt(energy + 1e-30) / (n * n);
     let best = -Infinity;
@@ -1144,7 +1283,9 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   if (Math.min(image.width, image.height) < 48) return none;
 
   // 1. The copy kept the frame: the period follows from its size.
-  const w = whiten(image, 640);
+  pixelKernel()?.reset(); // a detection begins: what the last one put in the kernel's memory is given up
+  const full = luminance(image);
+  const w = whiten(image, 640, full);
   const scratch = foldScratch(Math.max(w.width, image.width));
   let aligned: FoldPeak & { period: [number, number] } = { score: -Infinity, shift: [0, 0], period: [0, 0] };
   const tried = new Set<string>();
@@ -1208,10 +1349,10 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
 
   // 2. Unknown geometry (crop, screen capture, rotation, mirror, stretch): the
   // synchronisation peaks give the tile grid, the fold along it gives the verdict.
-  const coarse = whiten(image, 448);
+  const coarse = factorFor(image, 448) === w.factor ? w : whiten(image, 448, full);
   // The peaks are looked for in a reduced picture; the grid they give is then checked on one
   // sharp enough to still hold the fine part of the mark.
-  const sharp = w.factor === 1 ? w : whiten(image, 1100);
+  const sharp = w.factor === 1 ? w : factorFor(image, 1100) === coarse.factor ? coarse : whiten(image, 1100, full);
   const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse, w);
   if (found && found.score >= SEARCH_CUT) {
     return {
@@ -1253,10 +1394,33 @@ interface Spectrum {
   peaks: Float32Array;
 }
 
+/** The ring (whole radius, the outermost taken together) of each bin of the 1024 × 1024 spectrum, and the bins of each ring: the same for every picture, made once. */
+let rings: { radius: Uint16Array; counts: Uint32Array } | undefined;
+function ringsOf(): { radius: Uint16Array; counts: Uint32Array } {
+  if (rings) return rings;
+  const n = 1024, half = n / 2;
+  const radius = new Uint16Array(n * n), counts = new Uint32Array(half + 2);
+  for (let v = 0; v < n; v++) {
+    const fv = v < half ? v : v - n;
+    for (let u = 0; u < n; u++) {
+      const fu = u < half ? u : u - n;
+      const r = Math.min(half + 1, Math.round(Math.sqrt(fu * fu + fv * fv)));
+      radius[v * n + u] = r;
+      counts[r]!++;
+    }
+  }
+  return (rings = { radius, counts });
+}
+
 /** Fourier power of the whitened picture, zero-padded so a peak spans a few bins, flattened over radius. */
-function peakSpectrum(w: Whitened): Spectrum {
+function peakSpectrum(w: Whitened, scratch?: FoldScratch): Spectrum {
   const n = 1024;
-  const grid = new Float64Array(2 * n * n);
+  // With the kernel the grid lies in its memory and is transformed there; the rest reads it where it lies.
+  const held = scratch ? roomOf(scratch) : null;
+  const turns = held ? lodge(held.kernel, turnsFor(n, false)) : 0, rev = held ? lodge(held.kernel, fftPlan(n).rev) : 0;
+  if (held && !held.room.peak) held.room.peak = held.kernel.alloc(16 * n * n);
+  const compiled = held && turns && rev && held.room.peak ? held : null;
+  const grid = compiled ? new Float64Array(compiled.kernel.memory.buffer, compiled.room.peak, 2 * n * n).fill(0) : new Float64Array(2 * n * n);
   // A picture longer than the grid contributes its centre.
   const offX = Math.max(0, Math.floor((w.width - n) / 2));
   const offY = Math.max(0, Math.floor((w.height - n) / 2));
@@ -1276,24 +1440,16 @@ function peakSpectrum(w: Whitened): Spectrum {
   for (let y = 0; y < ch; y++) {
     for (let x = 0; x < cw; x++) grid[2 * (y * n + x)] = w.values[(y + offY) * w.width + x + offX]! * wx[x]! * wy[y]!;
   }
-  fft2d(grid, n);
+  if (compiled) compiled.kernel.fft2(compiled.room.peak, n, 0, turns, rev);
+  else fft2d(grid, n);
   const power = new Float32Array(n * n);
   const half = n / 2;
   const sums = new Float64Array(half + 2);
-  const counts = new Uint32Array(half + 2);
-  const radius = new Uint16Array(n * n);
-  for (let v = 0; v < n; v++) {
-    const fv = v < half ? v : v - n;
-    for (let u = 0; u < n; u++) {
-      const fu = u < half ? u : u - n;
-      const i = v * n + u;
-      const p = grid[2 * i]! ** 2 + grid[2 * i + 1]! ** 2;
-      power[i] = p;
-      const r = Math.min(half + 1, Math.round(Math.sqrt(fu * fu + fv * fv)));
-      radius[i] = r;
-      sums[r]! += p;
-      counts[r]!++;
-    }
+  const { radius, counts } = ringsOf();
+  for (let i = 0; i < n * n; i++) {
+    const p = grid[2 * i]! ** 2 + grid[2 * i + 1]! ** 2;
+    power[i] = p;
+    sums[radius[i]!]! += p;
   }
   // Mean power per radius, smoothed over neighbouring radii so a peak does not lift its own baseline.
   const baseline = new Float64Array(half + 2);
@@ -1321,13 +1477,15 @@ function peakSpectrum(w: Whitened): Spectrum {
       sum += power[row + ((u + reach + 1) & (n - 1))]! - power[row + ((u - reach + n) & (n - 1))]!;
     }
   }
+  // Down the columns the same way, every column's running sum kept while the grid is walked along its rows.
   const local = new Float32Array(n * n);
-  for (let u = 0; u < n; u++) {
-    let sum = 0;
-    for (let k = -reach; k <= reach; k++) sum += rowSums[((k + n) & (n - 1)) * n + u]!;
-    for (let v = 0; v < n; v++) {
-      local[v * n + u] = sum;
-      sum += rowSums[((v + reach + 1) & (n - 1)) * n + u]! - rowSums[((v - reach + n) & (n - 1)) * n + u]!;
+  const running = new Float64Array(n);
+  for (let k = -reach; k <= reach; k++) for (let u = 0, row = ((k + n) & (n - 1)) * n; u < n; u++) running[u]! += rowSums[row + u]!;
+  for (let v = 0; v < n; v++) {
+    const row = v * n, enters = ((v + reach + 1) & (n - 1)) * n, leaves = ((v - reach + n) & (n - 1)) * n;
+    for (let u = 0; u < n; u++) {
+      local[row + u] = running[u]!;
+      running[u] = running[u]! + (rowSums[enters + u]! - rowSums[leaves + u]!);
     }
   }
   for (let i = 0; i < n * n; i++) {
@@ -1335,19 +1493,23 @@ function peakSpectrum(w: Whitened): Spectrum {
     const around = (local[i]! - power[i]!) / (span * span - 1);
     power[i] = power[i]! / (around + 0.05);
   }
+  // The highest of nine is the highest of three along the row, of three rows.
   const peaks = new Float32Array(n * n);
+  const across = rowSums;
+  for (let v = 0; v < n; v++) {
+    const mid = v * n;
+    for (let u = 0; u < n; u++) {
+      const a = power[mid + ((u - 1 + n) & (n - 1))]!, b = power[mid + u]!, c = power[mid + ((u + 1) & (n - 1))]!;
+      across[mid + u] = a > b ? (a > c ? a : c) : b > c ? b : c;
+    }
+  }
   for (let v = 0; v < n; v++) {
     const up = ((v - 1 + n) % n) * n;
     const mid = v * n;
     const down = ((v + 1) % n) * n;
     for (let u = 0; u < n; u++) {
-      const l = (u - 1 + n) % n;
-      const r = (u + 1) % n;
-      peaks[mid + u] = Math.max(
-        power[up + l]!, power[up + u]!, power[up + r]!,
-        power[mid + l]!, power[mid + u]!, power[mid + r]!,
-        power[down + l]!, power[down + u]!, power[down + r]!,
-      );
+      const a = across[up + u]!, b = across[mid + u]!, c = across[down + u]!;
+      peaks[mid + u] = a > b ? (a > c ? a : c) : b > c ? b : c;
     }
   }
   // What a point of the spectrum reads by chance: every 37th bin outside the lowest frequencies.
@@ -1391,8 +1553,8 @@ interface GridCandidate {
 function keepBest(list: GridCandidate[], candidate: GridCandidate, limit: number): void {
   if (list.length >= limit && candidate.score <= list[list.length - 1]!.score) return;
   // One entry per neighbourhood of the grid.
-  const scale = Math.hypot(candidate.fu[0], candidate.fu[1]) * 0.05;
-  const near = list.findIndex((c) => Math.hypot(c.fu[0] - candidate.fu[0], c.fu[1] - candidate.fu[1]) < scale && Math.hypot(c.fv[0] - candidate.fv[0], c.fv[1] - candidate.fv[1]) < scale);
+  const scale = length2(candidate.fu[0], candidate.fu[1]) * 0.05;
+  const near = list.findIndex((c) => length2(c.fu[0] - candidate.fu[0], c.fu[1] - candidate.fu[1]) < scale && length2(c.fv[0] - candidate.fv[0], c.fv[1] - candidate.fv[1]) < scale);
   if (near >= 0) {
     if (list[near]!.score >= candidate.score) return;
     list.splice(near, 1);
@@ -1431,19 +1593,18 @@ function constellationScore(spectrum: Spectrum, key: PixelKey, fu: Vec, fv: Vec)
   const { n, peaks } = spectrum;
   const { sync, coarseSync } = key;
   const half = n / 2;
-  const sums = [0, 0];
-  const inside = [0, 0];
+  const fux = fu[0], fuy = fu[1], fvx = fv[0], fvy = fv[1];
+  let coarseSum = 0, fineSum = 0, coarseInside = 0, fineInside = 0;
   for (let i = 0; i < sync.length; i++) {
-    const [u, v] = sync[i]!;
-    const kx = Math.round(n * (u * fu[0] + v * fv[0]));
-    const ky = Math.round(n * (u * fu[1] + v * fv[1]));
+    const point = sync[i]!, u = point[0], v = point[1];
+    const kx = Math.round(n * (u * fux + v * fvx));
+    const ky = Math.round(n * (u * fuy + v * fvy));
     if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
     const value = peaks[((ky + n) % n) * n + ((kx + n) % n)]!;
-    const part = i < coarseSync ? 0 : 1;
-    sums[part]! += value > PEAK_CAP ? PEAK_CAP : value;
-    inside[part]!++;
+    const capped = value > PEAK_CAP ? PEAK_CAP : value;
+    if (i < coarseSync) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
   }
-  return standOut(spectrum, sums[0]!, inside[0]!, enough(coarseSync), sums[1]!, inside[1]!, enough(sync.length - coarseSync));
+  return standOut(spectrum, coarseSum, coarseInside, enough(coarseSync), fineSum, fineInside, enough(sync.length - coarseSync));
 }
 
 /**
@@ -1457,34 +1618,60 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
   const count = key.sync.length;
   const radii = key.sync.map(([u, v]) => Math.hypot(u, v));
   const angles = key.sync.map(([u, v]) => Math.atan2(v, u));
-  const cos = new Float64Array(count);
-  const sin = new Float64Array(count);
+  let cos = new Float64Array(count), sin = new Float64Array(count);
   const best: GridCandidate[] = [];
-  const coarseEnough = enough(key.coarseSync);
-  const fineEnough = enough(count - key.coarseSync);
+  const split = key.coarseSync;
+  const coarseEnough = enough(split);
+  const fineEnough = enough(count - split);
   const step = (0.5 * Math.PI) / 180;
+  const inverses: number[] = [];
+  for (let period = minPeriod; period <= maxPeriod; period *= 1.01) inverses.push(1 / period);
+  const periods = inverses.length, even = periods + (periods & 1);
+  // One turn of the constellation at a time, every period of it: each point's heights along its
+  // ray go to the sums of the periods. Four runs of periods: the sums of the coarse half and of
+  // the fine one, then how many points of each fell inside. The kernel does a turn in one call,
+  // with the spectrum in its memory, two periods at a time (hence an even count of them).
+  let inverse = new Float64Array(even), sums = new Float64Array(4 * even);
+  inverse.set(inverses);
+  const kernel = pixelKernel();
+  let at: { peaks: number; cos: number; sin: number; inverse: number; sums: number } | null = null;
+  if (kernel) {
+    at = { peaks: lodge(kernel, peaks), cos: lodge(kernel, cos), sin: lodge(kernel, sin), inverse: lodge(kernel, inverse), sums: lodge(kernel, sums) };
+    if (!at.peaks || !at.cos || !at.sin || !at.inverse || !at.sums) at = null;
+    else {
+      // The turn is written, and the sums are read, where they lie in the kernel's memory.
+      const buffer = kernel.memory.buffer;
+      cos = new Float64Array(buffer, at.cos, count); sin = new Float64Array(buffer, at.sin, count);
+      inverse = new Float64Array(buffer, at.inverse, even); sums = new Float64Array(buffer, at.sums, 4 * even);
+    }
+  }
   for (const mirror of [1, -1]) {
     for (let angle = 0; angle < Math.PI; angle += step) {
       for (let i = 0; i < count; i++) {
         cos[i] = Math.cos(mirror * angles[i]! + angle) * radii[i]! * n;
         sin[i] = Math.sin(mirror * angles[i]! + angle) * radii[i]! * n;
       }
-      for (let period = minPeriod; period <= maxPeriod; period *= 1.01) {
-        const inverse = 1 / period;
-        let coarseSum = 0, fineSum = 0, coarseInside = 0, fineInside = 0;
+      if (kernel && at) kernel.rings(at.peaks, n, at.cos, at.sin, count, split, at.inverse, even, MIN_PEAK_RADIUS_SQ, PEAK_CAP, at.sums);
+      else {
+        sums.fill(0);
         for (let i = 0; i < count; i++) {
-          const kx = Math.round(cos[i]! * inverse);
-          const ky = Math.round(sin[i]! * inverse);
-          if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
-          const value = peaks[((ky + n) & (n - 1)) * n + ((kx + n) & (n - 1))]!;
-          const capped = value > PEAK_CAP ? PEAK_CAP : value;
-          if (i < key.coarseSync) { coarseSum += capped; coarseInside++; } else { fineSum += capped; fineInside++; }
+          const c = cos[i]!, s = sin[i]!, sum = i < split ? 0 : even, inside = sum + 2 * even;
+          for (let p = 0; p < periods; p++) {
+            const kx = Math.round(c * inverse[p]!);
+            const ky = Math.round(s * inverse[p]!);
+            if (kx >= half - 1 || kx <= 1 - half || ky >= half - 1 || ky <= 1 - half || kx * kx + ky * ky < MIN_PEAK_RADIUS_SQ) continue;
+            const value = peaks[((ky + n) & (n - 1)) * n + ((kx + n) & (n - 1))]!;
+            sums[sum + p]! += value > PEAK_CAP ? PEAK_CAP : value;
+            sums[inside + p]!++;
+          }
         }
-        const score = standOut(spectrum, coarseSum, coarseInside, coarseEnough, fineSum, fineInside, fineEnough);
+      }
+      for (let p = 0; p < periods; p++) {
+        const score = standOut(spectrum, sums[p]!, sums[2 * even + p]!, coarseEnough, sums[even + p]!, sums[3 * even + p]!, fineEnough);
         if (score <= 0) continue;
         if (best.length >= SQUARE_GRIDS_KEPT && score <= best[best.length - 1]!.score) continue;
-        const c = Math.cos(angle) * inverse;
-        const s = Math.sin(angle) * inverse;
+        const c = Math.cos(angle) * inverses[p]!;
+        const s = Math.sin(angle) * inverses[p]!;
         keepBest(best, { score, fu: [c, s], fv: [-s * mirror, c * mirror] }, SQUARE_GRIDS_KEPT);
       }
     }
@@ -1569,8 +1756,8 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
             // u1·fu + v1·fv = a, u2·fu + v2·fv = b
             const fu: Vec = [(ax * v2 - bx * v1) / det, (ay * v2 - by * v1) / det];
             const fv: Vec = [(u1 * bx - u2 * ax) / det, (u1 * by - u2 * ay) / det];
-            const lu = Math.hypot(fu[0], fu[1]);
-            const lv = Math.hypot(fv[0], fv[1]);
+            const lu = length2(fu[0], fu[1]);
+            const lv = length2(fv[0], fv[1]);
             if (lu < minF || lu > maxF || lv < minF || lv > maxF) continue;
             const ratio = lu / lv;
             if (ratio < 0.45 || ratio > 2.2) continue;
@@ -1685,7 +1872,7 @@ function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: Gri
 
 function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w, middle?: Whitened & { factor: number }): PeakSearchResult | null {
   if (key.coarseSync < enough(SYNC_PEAKS_BASE) || key.sync.length - key.coarseSync < enough(SYNC_PEAKS_BASE)) return null;
-  let spectrum = peakSpectrum(w);
+  let spectrum = peakSpectrum(w, scratch);
   /** What the spectrum in use was taken from; candidate grids are in its pixels. */
   let from = w;
   const maxPeriod = Math.max(w.width, w.height) * 1.5;
@@ -1717,7 +1904,7 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
   if (middle && middle.factor < w.factor) {
     // The reduced picture has lost the fine peaks. An upright copy is looked for once more in a
     // sharper one (its middle, when it is larger than the transform), where they still stand.
-    spectrum = peakSpectrum(middle);
+    spectrum = peakSpectrum(middle, scratch);
     from = middle;
     const found = consider(searchUprightGrids(spectrum, key, minPeriod, Math.max(middle.width, middle.height) * 1.5));
     spectrum = reduced;
@@ -1731,6 +1918,7 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
 
 /** The score of the first aligned test alone (the copy's own frame at its own proportions): what FRAME_CUT is measured on. */
 function ownFrameScore(image: RgbaImage, key: PixelKey): number {
+  pixelKernel()?.reset();
   const w = whiten(image, 640);
   const scratch = foldScratch(Math.max(w.width, image.width));
   const aspect = w.width / w.height;
@@ -1921,12 +2109,14 @@ function judgeFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: Fo
  * Looks for the mark of `key` in `image`, written at an offset its picture decided, and says
  * whether it lies where this copy's content says it should (`bound`).
  */
-export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFor: OffsetsFor, options: { everyOrientation?: boolean } = {}): PlacedPixelMarkResult {
+export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFor: OffsetsFor, options: { everyOrientation?: boolean; /** The picture's luminance, when the caller has it. */ luma?: Float32Array } = {}): PlacedPixelMarkResult {
   const none: PlacedPixelMarkResult = { detected: false, bound: false, score: 0, mode: "none", cut: SEARCH_CUT, keyId: key.id };
   if (Math.min(image.width, image.height) < 48) return none;
 
   // 1. The copy kept the frame.
-  const w = whiten(image, 640);
+  pixelKernel()?.reset(); // a detection begins: what the last one put in the kernel's memory is given up
+  const full = options.luma ?? luminance(image);
+  const w = whiten(image, 640, full);
   const scratch = foldScratch(Math.max(w.width, w.height, image.width, image.height));
   const offsets = offsetsFor(0);
   const upright = judgeFrame(w, key, scratch, offsets);
@@ -1964,9 +2154,10 @@ export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFo
   }
   tests.push([cut.score, SEARCH_CUT]);
 
-  // 2. Unknown geometry: the synchronisation peaks give the tile grid (as before).
-  const coarse = whiten(image, 448);
-  const sharp = w.factor === 1 ? w : whiten(image, 1100);
+  // 2. Unknown geometry: the synchronisation peaks give the tile grid (as before). A picture
+  // reduced by the same factor is the same picture: it is whitened once.
+  const coarse = factorFor(image, 448) === w.factor ? w : whiten(image, 448, full);
+  const sharp = w.factor === 1 ? w : factorFor(image, 1100) === coarse.factor ? coarse : whiten(image, 1100, full);
   const onSharp = sharp.factor < coarse.factor ? sharp : coarse;
   const found = searchByPeaks(coarse, key, scratch, onSharp, w);
   tests.push([found?.score ?? 0, SEARCH_CUT]);
