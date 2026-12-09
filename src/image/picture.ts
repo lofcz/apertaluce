@@ -32,10 +32,12 @@
  */
 import { directions, oriented, project, reduce, sfc32, type Directions } from "./content.ts";
 import { exponentialSurprise, looksSurprise, readTogether, type LayerReading, type Verdict } from "./layers.ts";
-import { CUT_SCALES, detectCuts, detectLight, embedLight, lightKey, seenOf, type LightKey } from "./light.ts";
+import { CUT_SCALES, detectCuts, detectLight, embedLight, embedLightAt, LIGHT_KERNEL_MAX_PIXELS, lightKey, seenOf, type LightKey } from "./light.ts";
+import { pixelKernel } from "./kernel.ts";
+import { blockOf, markLarge } from "./large.ts";
 import { sip } from "./sip.ts";
 import { turnedBack, turnOf } from "./turn.ts";
-import { derivePixelKey, detectPlacedPixelMark, embedPixelMark, TILE_CELLS, type PixelKey, type RgbaImage } from "./mark.ts";
+import { derivePixelKey, detectPlacedPixelMark, embedInKernelAt, embedPixelMark, TILE_CELLS, type PixelKey, type RgbaImage } from "./mark.ts";
 
 /** Coefficients a side of the coarse layout the content bits are taken from (the lowest, without the mean). */
 const LOW = 6;
@@ -63,7 +65,8 @@ const LIGHT_QUIET = 0.75;
  * not the key's it passes z with chance exp(-z² / 2). A copy is read on at most 417 frames, in 8
  * orientations and up to 32 readings of the signature, then at 113 scales of brightness, and all
  * of that once more when it is set upright: under 300,000 readings, so at most 2 in ten million
- * copies pass 7.5 (derived). Measured on 159 unmarked screenshots, as they are, in a page and at
+ * copies pass 7.5 (derived). (Since the frames of a page are read 250 at most, not 400, there are
+ * fewer: the cut errs the safe way.) Measured on 159 unmarked screenshots, as they are, in a page and at
  * half size, two keys, 954 readings: median 4.63, 99 % under 5.74, highest 6.23.
  */
 export const LIGHT_CUT = 7.5;
@@ -71,9 +74,10 @@ const LIGHT_LOOKS = 3e5;
 /** How far the median of the tile's unmarked scores lies under its cut (measured; see ./layers.ts). */
 const TILE_BELOW = 2.5;
 /**
- * The cut of the lattice for cuts. Its score is the highest over 8 sizes, 1,024 starts, 256
- * shifts and 8 orientations, twice when the copy is set upright: 34 million readings, each
- * passing z with chance exp(-z² / 2), so at most 2 in a million copies pass 7.8 (derived). The
+ * The cut of the lattice for cuts. Its score is the highest over 6 sizes, up to 1,024 starts (256
+ * at a quarter of the size), 256 shifts and 8 orientations, and once more at one size when the copy
+ * is set upright: 13 million readings (it was 34 million, for which the cut was set), each passing z
+ * with chance exp(-z² / 2), so at most 1 in a million copies pass 7.8 (derived). The
  * same 954 readings: median 5.72, 99 % under 6.40, highest 6.67, which is what 9 million
  * independent readings would give.
  */
@@ -190,46 +194,86 @@ export interface PictureMarkOptions {
 }
 
 /**
- * White and black get one level of room. A pixel at the end of the scale can be moved one way
- * only, so half of the grain written on paper white would be lost, and with it half of what the
- * tile is read by there (measured: on six screenshots the tile read about a tenth lower on
- * every copy). The same level all over is nothing an eye can find.
- */
-function makeRoom(image: RgbaImage): void {
-  const d = image.data;
-  for (let p = 0; p < d.length; p += 4) {
-    if (d[p + 3] === 0) continue;
-    for (let c = 0; c < 3; c++) {
-      const v = d[p + c]!;
-      if (v === 255) d[p + c] = 254;
-      else if (v === 0) d[p + c] = 1;
-    }
-  }
-}
-
-/**
  * Adds both layers to `image` in place: the light first, the grain over it (the grain's mean
  * over a cell is nothing, so it leaves the light as written). Fully transparent pixels are left
  * alone by the tile. Returns the PSNR of the whole change.
  */
 export function embedPictureMark(image: RgbaImage, key: PictureKey, options: PictureMarkOptions = {}): { psnr: number } {
+  const strength = options.strength ?? 1;
+  const ease = Math.min(1, strength);
+  const light = ease < 1 ? { ...key.light, ease, cutsEase: ease } : key.light;
+  // A large picture is worked out on a model of it and written in one pass (./large.ts).
+  if (blockOf(image.width, image.height) > 1) return psnrOf(markLarge(image, light, key.tile, strength, (reduced) => (reduced ? offsetOf(key, contentBits(key, reduced).bits) : [0, 0])));
+  const done = markInKernel(image, key, light, strength);
+  if (done) return done;
   const before = image.data.slice();
-  makeRoom(image);
-  const ease = Math.min(1, options.strength ?? 1);
-  embedLight(image, ease < 1 ? { ...key.light, ease, cutsEase: ease } : key.light);
+  // White and black are given room first (makeRoom of ./light.ts), by the light's embedder where it has the picture.
+  embedLight(image, light, undefined, undefined, true);
   // A picture with no content to speak of gets offset zero and cannot be bound by its tile.
-  const reduced = reduce(image);
+  const reduced = reduce(image, true);
   const offset: [number, number] = reduced ? offsetOf(key, contentBits(key, reduced).bits) : [0, 0];
-  embedPixelMark(image, key.tile, { strength: options.strength ?? 1, offset });
+  embedPixelMark(image, key.tile, { strength, offset });
+  return psnrOf(change(before, image.data));
+}
+
+function psnrOf([squared, touched]: [number, number]): { psnr: number } {
+  const mse = touched ? squared / touched : 0;
+  return { psnr: mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity };
+}
+
+/**
+ * embedPictureMark with the picture in the compiled kernel's memory from start to end: copied in
+ * once and out once, every layer working on it where it is. Null where there is no kernel or no
+ * room for it all (the picture is then as it was).
+ */
+function markInKernel(image: RgbaImage, key: PictureKey, light: LightKey, strength: number): { psnr: number } | null {
+  const { width: w, height: h } = image, n = 4 * w * h;
+  if (w * h > LIGHT_KERNEL_MAX_PIXELS || w < 2 || h < 2) return null;
+  const kernel = pixelKernel();
+  if (!kernel) return null;
+  kernel.reset();
+  const pImage = kernel.alloc(n), pOut = kernel.alloc(16);
+  if (!pImage || !pOut) return null;
+  new Uint8Array(kernel.memory.buffer, pImage, n).set(image.data);
+  const lit = embedLightAt(kernel, pImage, w, h, light, true);
+  if (!lit) return null;
+  // A picture with no content to speak of gets offset zero and cannot be bound by its tile.
+  const reduced = reduce(image, { kernel, at: lit });
+  const offset: [number, number] = reduced ? offsetOf(key, contentBits(key, reduced).bits) : [0, 0];
+  if (!embedInKernelAt(kernel, lit, w, h, key.tile, { strength, offset })) return null;
+  // The picture as it came, for the change, where it was before the light was written from it.
+  new Uint8Array(kernel.memory.buffer, pImage, n).set(image.data);
+  kernel.lightChange(pImage, lit, w * h, pOut);
+  const out = new Float64Array(kernel.memory.buffer, pOut, 2);
+  const result = psnrOf([out[0]!, out[1]!]);
+  image.data.set(new Uint8Array(kernel.memory.buffer, lit, n));
+  return result;
+}
+
+/** The summed squared change of green over the pixels that are not wholly transparent, and how many those are (whole numbers: the same in any order). */
+function change(before: Uint8Array | Uint8ClampedArray, after: Uint8Array | Uint8ClampedArray): [number, number] {
+  const n = before.length >> 2;
+  const kernel = n <= 16_000_000 ? pixelKernel() : null;
+  if (kernel) {
+    kernel.reset();
+    const pBefore = kernel.alloc(4 * n), pAfter = kernel.alloc(4 * n), pOut = kernel.alloc(16);
+    if (pBefore && pAfter && pOut) {
+      const buffer = kernel.memory.buffer;
+      new Uint8Array(buffer, pBefore, 4 * n).set(before);
+      new Uint8Array(buffer, pAfter, 4 * n).set(after);
+      kernel.lightChange(pBefore, pAfter, n, pOut);
+      const out = new Float64Array(kernel.memory.buffer, pOut, 2);
+      return [out[0]!, out[1]!];
+    }
+  }
   let squared = 0;
   let touched = 0;
   for (let p = 0; p < before.length; p += 4) {
     if (before[p + 3] === 0) continue;
     touched++;
-    squared += (image.data[p + 1]! - before[p + 1]!) ** 2;
+    squared += (after[p + 1]! - before[p + 1]!) ** 2;
   }
-  const mse = touched ? squared / touched : 0;
-  return { psnr: mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity };
+  return [squared, touched];
 }
 
 export interface PictureMarkResult {
@@ -249,32 +293,100 @@ export interface PictureMarkResult {
   keyId: string;
 }
 
+/**
+ * The most pixels a copy is read at. A larger copy is reduced by the power of two that brings it
+ * to this or under (1920 x 1080 to 960 x 540): its frame's means are those of the copy, its grain
+ * is read on a reduced picture anyway (./mark.ts), and its lattice for cuts, whose cells are 32
+ * pixels, has cells of 32 / f, one of the sizes the cuts are read at when f is 2 or 4.
+ */
+const WORK_PIXELS = 1_400_000;
+/** The lattice for cuts, and a copy set upright, are read on a copy of at most this many pixels (1248 x 832 at half its size). */
+const SEARCH_PIXELS = 600_000;
+/** A copy turned by less than this many degrees is read as it is: its frame and its cells lie within a few pixels of where an upright reading would put them. */
+const TURN_WORTH = 1;
+/** The copy set upright is read at half its size past this longest side. */
+const UPRIGHT_LONG = 1024;
+
+/** `image` reduced by a power of two to WORK_LONG or under: the mean of each f x f pixels, to the nearest level. */
+export function workingCopy(image: RgbaImage, most = WORK_PIXELS): RgbaImage {
+  let f = 1;
+  while ((image.width / f) * (image.height / f) > most && f < 16) f *= 2;
+  return f === 1 ? image : shrunk(image, f);
+}
+
+/** `image` reduced by f, a power of two up to 16: the mean of each f x f pixels, to the nearest level (a half up). */
+export function shrunk(image: RgbaImage, f: number): RgbaImage {
+  const { width, height, data } = image, w = Math.floor(width / f), h = Math.floor(height / f);
+  const kernel = width * height <= 64_000_000 ? pixelKernel() : null;
+  if (kernel) {
+    kernel.reset();
+    const src = kernel.alloc(4 * width * height), out = kernel.alloc(4 * w * h);
+    if (src && out) {
+      new Uint8Array(kernel.memory.buffer, src, 4 * width * height).set(data);
+      kernel.shrink(src, width, height, f, out);
+      return { data: new Uint8ClampedArray(kernel.memory.buffer.slice(out, out + 4 * w * h)), width: w, height: h };
+    }
+  }
+  const out = new Uint8ClampedArray(4 * w * h), acc = new Uint32Array(4 * w), half = (f * f) >> 1, shift = Math.log2(f * f);
+  for (let y = 0; y < h; y++) {
+    acc.fill(0);
+    for (let v = 0; v < f; v++) for (let x = 0, p = 4 * (y * f + v) * width; x < w; x++) for (let u = 0; u < f; u++, p += 4) {
+      acc[4 * x]! += data[p]!; acc[4 * x + 1]! += data[p + 1]!; acc[4 * x + 2]! += data[p + 2]!; acc[4 * x + 3]! += data[p + 3]!;
+    }
+    for (let i = 0, o = 4 * y * w; i < 4 * w; i++) out[o + i] = (acc[i]! + half) >> shift;
+  }
+  return { data: out, width: w, height: h };
+}
+
 /** Looks for the mark of `key` in `image`. Blind: the copy and the key, nothing else. */
-export function detectPictureMark(image: RgbaImage, key: PictureKey): PictureMarkResult {
+export function detectPictureMark(copy: RgbaImage, key: PictureKey): PictureMarkResult {
+  // A large copy is read reduced: its frame, its grain and its lattice for cuts at a size every reading can afford.
+  const image = workingCopy(copy);
   const lightOf = (score: number): LayerReading => ({ name: "light", detected: score >= LIGHT_CUT, score, cut: LIGHT_CUT, surprise: looksSurprise(score, LIGHT_LOOKS), bound: true });
   const cutsOf = (score: number): LayerReading => ({ name: "cuts", detected: score >= CUTS_CUT, score, cut: CUTS_CUT, surprise: looksSurprise(score, CUTS_LOOKS), bound: false });
   // The copy's brightness and its summed-area table are worked out once, for all three layers.
   const seen = seenOf(image);
-  let light = lightOf(detectLight(image, key.light, 2 * LIGHT_CUT, false, [], seen).score);
   const reduced = reduce(image);
-  const placed = detectPlacedPixelMark(image, key.tile, (way) => offsetsOf(key, reduced && oriented(reduced, way)), { luma: seen.y });
+  const offsetsFor = (way: number): Array<[number, number]> => offsetsOf(key, reduced && oriented(reduced, way));
+  // First what a copy read as it is binds by, and cheaply: the light on the copy's own frame, the
+  // grain on its own frame at its own proportions. Only a copy neither binds is searched.
+  let light = lightOf(detectLight(image, key.light, 2 * LIGHT_CUT, false, [], seen, true).score);
+  let placed = detectPlacedPixelMark(image, key.tile, offsetsFor, { luma: seen.y, quick: true });
+  if (!light.detected && !placed.bound) {
+    light = lightOf(Math.max(light.score, detectLight(image, key.light, 2 * LIGHT_CUT, false, [], seen).score));
+    placed = detectPlacedPixelMark(image, key.tile, offsetsFor, { luma: seen.y });
+  }
   const tile: LayerReading = { name: "tile", detected: placed.detected, score: placed.score, cut: placed.cut, surprise: exponentialSurprise(placed.score, placed.cut, TILE_BELOW), bound: placed.bound };
   // The lattice for cuts is what is left when the frame is gone and the grain with it: read only then.
-  let cuts = key.light.tile ? cutsOf(light.detected || tile.detected ? 0 : detectCuts(image, key.light, 2 * CUTS_CUT, key.scales, seen)!.score) : undefined;
+  // It is read on a copy of SEARCH_PIXELS or under, each size it is read at divided by the reduction.
+  let by = 1;
+  while ((image.width / by) * (image.height / by) > SEARCH_PIXELS) by *= 2;
+  // Made only for a copy the readings so far leave unbound.
+  const small = by > 1 && !(light.detected || tile.bound) ? shrunk(image, by) : image;
+  if (small === image) by = 1;
+  let cuts: LayerReading | undefined;
+  if (key.light.tile) cuts = cutsOf(light.detected || tile.detected ? 0 : detectCuts(small, key.light, 2 * CUTS_CUT, key.scales.map((s) => s / by), small === image ? seen : seenOf(small))!.score);
   const together = (): Verdict => readTogether(cuts ? [light, tile, cuts] : [light, tile]);
   let verdict = together();
   let turn: number | undefined;
   if (!verdict.bound) {
     // Nothing yet, or nothing that says whose picture this is: a copy turned by an odd angle has no
-    // frame along its rows and columns. Set upright by its own lines (./turn.ts), the light is read again.
-    const angle = turnOf(image);
-    if (angle !== null) {
-      const upright = turnedBack(image, angle);
+    // frame along its rows and columns. Set upright by its own lines (./turn.ts), the light is read
+    // again: on the copy reduced for the searches, where a frame's cells have the same means.
+    const angle = turnOf(small);
+    if (angle !== null && Math.abs(angle) >= TURN_WORTH) {
+      // Read at half its size once it is large: a frame and its cells are read as well there, and the
+      // lattice for cuts, at 16-pixel cells, at a size it is read at anyway.
+      const turned = turnedBack(small, angle);
+      const half = Math.max(turned.image.width, turned.image.height) > UPRIGHT_LONG;
+      const f = turned.frame;
+      const upright = half ? { image: shrunk(turned.image, 2), frame: f && { x0: f.x0 / 2, y0: f.y0 / 2, x1: f.x1 / 2, y1: f.y1 / 2 } } : turned;
       const set = seenOf(upright.image);
       const again = detectLight(upright.image, key.light, 2 * LIGHT_CUT, false, upright.frame ? [upright.frame] : [], set).score;
       if (again > light.score) { light = lightOf(again); if (light.detected) turn = angle; }
       if (cuts && !light.detected) {
-        const piece = detectCuts(upright.image, key.light, 2 * CUTS_CUT, key.scales, set)!.score;
+        // A turned piece is looked for at the size it was marked at only (half of it on a halved copy).
+        const piece = detectCuts(upright.image, key.light, 2 * CUTS_CUT, [(half ? 0.5 : 1) / by], set)!.score;
         if (piece > cuts.score) { cuts = cutsOf(piece); if (cuts.detected) turn = angle; }
       }
       verdict = together();

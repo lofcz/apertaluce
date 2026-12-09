@@ -14,6 +14,8 @@ import type { RgbaImage } from "./mark.ts";
 const WORK = 640;
 /** A gradient weaker than this (grey levels across two pixels) is not an edge. */
 const EDGE = 24;
+/** Degrees between the angles tried first; the twentieths about the best reach 0.6 either way. */
+const COARSE = 1;
 /** Under this many degrees the copy is upright. */
 const UPRIGHT = 0.15;
 /** Past this many pixels the script does the work: the kernel's memory, once grown, stays grown. */
@@ -27,6 +29,24 @@ export function turnOf(image: RgbaImage): number | null {
   const by = Math.max(1, Math.ceil(Math.max(image.width, image.height) / WORK));
   const w = Math.floor(image.width / by), h = Math.floor(image.height / by);
   if (w < 48 || h < 48) return null;
+  const reach = Math.ceil(Math.hypot(w, h) / 2) + 3;
+  // With the compiled kernel the brightness and the edges are found there too, each of their four
+  // numbers in a run of its own, the runs as long as the most edges there can be.
+  const kernel = image.width * image.height <= KERNEL_MOST ? pixelKernel() : null;
+  if (kernel) {
+    kernel.reset();
+    const most = (w - 2) * (h - 2) + 1;
+    const at = { src: kernel.alloc(4 * image.width * image.height), y: kernel.alloc(4 * w * h), edges: kernel.alloc(32 * most), sums: kernel.alloc(32 * reach) };
+    if (at.src && at.y && at.edges && at.sums) {
+      new Uint8Array(kernel.memory.buffer, at.src, 4 * image.width * image.height).set(image.data);
+      const count = kernel.edges(at.src, image.width, by, w, h, at.y, at.edges, at.edges + 8 * most, at.edges + 16 * most, at.edges + 24 * most);
+      if (count < 200) return null;
+      // An edge of no climb at the end where their count is odd.
+      if (count & 1) for (let part = 0; part < 4; part++) new Float64Array(kernel.memory.buffer, at.edges + 8 * (part * most + count), 1)[0] = 0;
+      const even = count + (count & 1);
+      return angleOf((angle) => kernel.sharp(at.edges, at.edges + 8 * most, at.edges + 16 * most, at.edges + 24 * most, even, Math.cos(angle), Math.sin(angle), reach, at.sums, 2 * reach));
+    }
+  }
   const y = new Float32Array(w * h);
   const d = image.data;
   for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
@@ -50,9 +70,8 @@ export function turnOf(image: RgbaImage): number | null {
   // The edges summed along rows and columns turned by an angle pile up sharpest at the copy's own.
   // Each edge is shared between the two lines it lies between: rounded to one, lines at a slope of
   // small whole numbers (2 in 5, 1 in 3) would pile up by the grid alone.
-  const reach = Math.ceil(Math.hypot(w, h) / 2) + 3;
   const rows = new Float64Array(2 * reach), cols = new Float64Array(2 * reach);
-  let sharp = (angle: number): number => {
+  const sharp = (angle: number): number => {
     const c = Math.cos(angle), s = Math.sin(angle);
     rows.fill(0); cols.fill(0);
     for (let k = 0; k < 4 * count; k += 4) {
@@ -68,22 +87,14 @@ export function turnOf(image: RgbaImage): number | null {
     for (let k = 0; k < rows.length; k++) sum += rows[k]! * rows[k]! + cols[k]! * cols[k]!;
     return sum;
   };
-  // The compiled kernel does the same sums in the same order, with the edges in its memory: each
-  // of their four numbers in a run of its own, and an edge of no climb at the end where their count is odd.
-  const kernel = pixelKernel();
-  if (kernel) {
-    kernel.reset();
-    const even = count + (count & 1);
-    const pEdges = kernel.alloc(32 * even), pSums = kernel.alloc(16 * rows.length);
-    if (pEdges && pSums) {
-      const runs = new Float64Array(kernel.memory.buffer, pEdges, 4 * even).fill(0);
-      for (let k = 0; k < count; k++) for (let part = 0; part < 4; part++) runs[part * even + k] = edges[4 * k + part]!;
-      sharp = (angle) => kernel.sharp(pEdges, pEdges + 8 * even, pEdges + 16 * even, pEdges + 24 * even, even, Math.cos(angle), Math.sin(angle), reach, pSums, rows.length);
-    }
-  }
+  return angleOf(sharp);
+}
+
+/** The angle at which sharp() of the edges is highest: by halves of a degree, then by twentieths about the best, between them by a parabola. */
+function angleOf(sharp: (angle: number) => number): number | null {
   const radians = Math.PI / 180;
   let best = -1, coarse = 0;
-  for (let a = -45; a < 45; a += 0.5) { const v = sharp(a * radians); if (v > best) { best = v; coarse = a; } }
+  for (let a = -45; a < 45; a += COARSE) { const v = sharp(a * radians); if (v > best) { best = v; coarse = a; } }
   const fine = new Map<number, number>();
   let bestK = 0;
   best = -1;

@@ -237,7 +237,16 @@ function keySpectrum(key: PixelKey, n: number): Float64Array {
     }
   }
   const spectrum = toComplex(sampled, n);
-  fft2d(spectrum, n);
+  // The kernel's transform is fft2d's, value for value; a key's spectra are made once, and a fresh
+  // worker would otherwise make them in script not yet compiled well.
+  const kernel = pixelKernel();
+  const turns = kernel ? lodge(kernel, turnsFor(n, false)) : 0, rev = kernel && turns ? lodge(kernel, fftPlan(n).rev) : 0;
+  const at = kernel && turns && rev ? kernel.alloc(16 * n * n) : 0;
+  if (kernel && at) {
+    new Float64Array(kernel.memory.buffer, at, 2 * n * n).set(spectrum);
+    kernel.fft2(at, n, 0, turns, rev);
+    spectrum.set(new Float64Array(kernel.memory.buffer, at, 2 * n * n));
+  } else fft2d(spectrum, n);
   for (let v = 0; v < n; v++) {
     const fv = v <= n / 2 ? v : v - n;
     for (let u = 0; u < n; u++) {
@@ -463,6 +472,11 @@ function amplitudeMap(image: RgbaImage, factor: number, strength: number): { coa
       fine[my * mw + mx] = deviation / n;
     }
   }
+  return amplitudeFrom(mean, fine, mw, mh, strength);
+}
+
+/** The amplitude maps from the mean brightness and the mean deviation of each cell of an mw x mh grid (fine becomes the fine map). */
+export function amplitudeFrom(mean: Float32Array, fine: Float32Array, mw: number, mh: number, strength: number): { coarse: Float32Array; fine: Float32Array; width: number; height: number } {
   // Detail of the two finest octaves only: what has the grain of the fine part and can hide it.
   const smooth = blur3(mean, mw, mh);
   for (let i = 0; i < fine.length; i++) fine[i] = fine[i]! + Math.abs(mean[i]! - smooth[i]!);
@@ -561,8 +575,31 @@ function tilePosition(x: number, span: number, width: number, cellsPerPixel: num
   return span < width ? (x % span) * cellsPerPixel : (x * cellsPerPixel) % TILE;
 }
 
+/**
+ * Where the tile falls on a picture of width x height at an offset: per column of one span (after
+ * which it repeats) its tile cell and the weight of the next, per row the same.
+ */
+export function tilePlace(width: number, height: number, offset: readonly [number, number]): { span: number; x0: Int32Array; xw: Float32Array; y0: Int32Array; wy: Float64Array; factor: number } {
+  const short = Math.min(width, height);
+  const span = tileSpan(short, width);
+  const cellsPerPixel = (TILES_PER_SHORT_SIDE * TILE) / short;
+  const [ox, oy] = offset;
+  const x0 = new Int32Array(span), xw = new Float32Array(span), y0 = new Int32Array(height), wy = new Float64Array(height);
+  for (let x = 0; x < span; x++) {
+    const pos = (tilePosition(x, span, width, cellsPerPixel) + ox) % TILE;
+    x0[x] = Math.floor(pos);
+    xw[x] = pos - x0[x]!;
+  }
+  for (let y = 0; y < height; y++) {
+    const pos = (y * cellsPerPixel + oy) % TILE;
+    y0[y] = Math.floor(pos);
+    wy[y] = pos - y0[y]!;
+  }
+  return { span, x0, xw, y0, wy, factor: Math.max(1, Math.round(short / 512)) };
+}
+
 /** The constants the kernel takes, in the order of its enum (native/kernel.c). */
-const KERNEL_PARAMS = Float64Array.of(COARSE_FLOOR, COARSE_SLOPE, COARSE_CEIL, FINE_FLOOR, FINE_SLOPE, FINE_CEIL, DETAIL_FREE, FLAT_EPS, FLAT_REL, FLAT_REACH, RANGE_LO, RANGE_HI, FLAT_SOME, FLAT_MANY);
+export const KERNEL_PARAMS = Float64Array.of(COARSE_FLOOR, COARSE_SLOPE, COARSE_CEIL, FINE_FLOOR, FINE_SLOPE, FINE_CEIL, DETAIL_FREE, FLAT_EPS, FLAT_REL, FLAT_REACH, RANGE_LO, RANGE_HI, FLAT_SOME, FLAT_MANY);
 /** Past this many pixels the script does the work: the kernel's memory, once grown, stays grown. */
 const KERNEL_MAX_PIXELS = 16_000_000;
 
@@ -572,12 +609,26 @@ function embedInKernel(image: RgbaImage, key: PixelKey, options: EmbedOptions): 
   if (width * height > KERNEL_MAX_PIXELS || width < 2 || height < 2) return null;
   const kernel = pixelKernel();
   if (!kernel) return null;
-  const short = Math.min(width, height);
-  const factor = Math.max(1, Math.round(short / 512));
-  const span = tileSpan(short, width);
   kernel.reset();
   // Everything the script writes is allocated before the kernel allocates its own.
   const pData = kernel.alloc(4 * width * height);
+  if (!pData) return null;
+  new Uint8Array(kernel.memory.buffer, pData, 4 * width * height).set(data);
+  const done = embedInKernelAt(kernel, pData, width, height, key, options);
+  if (done) data.set(new Uint8Array(kernel.memory.buffer, pData, 4 * width * height));
+  return done;
+}
+
+/**
+ * embedInKernel on a picture already in the kernel's memory at pData, marked where it is; what it
+ * needs besides goes after what the kernel holds. Null when there is no room (the picture is then
+ * as it was).
+ */
+export function embedInKernelAt(kernel: PixelKernel, pData: number, width: number, height: number, key: PixelKey, options: EmbedOptions): { psnr: number } | null {
+  if (width * height > KERNEL_MAX_PIXELS || width < 2 || height < 2) return null;
+  const short = Math.min(width, height);
+  const factor = Math.max(1, Math.round(short / 512));
+  const span = tileSpan(short, width);
   const pTiles = kernel.alloc(2 * TILE * TILE * 4);
   const pX0 = kernel.alloc(4 * span);
   const pXw = kernel.alloc(4 * span);
@@ -588,9 +639,8 @@ function embedInKernel(image: RgbaImage, key: PixelKey, options: EmbedOptions): 
   const pParams = kernel.alloc(8 * KERNEL_PARAMS.length);
   const pMaps = kernel.alloc(4 * 4);
   const pResult = kernel.alloc(8 * 2);
-  if (!pData || !pTiles || !pX0 || !pXw || !pY0 || !pWy || !pRows || !pPix || !pParams || !pMaps || !pResult) return null;
+  if (!pTiles || !pX0 || !pXw || !pY0 || !pWy || !pRows || !pPix || !pParams || !pMaps || !pResult) return null;
   let buffer = kernel.memory.buffer;
-  new Uint8Array(buffer, pData, 4 * width * height).set(data);
   new Float64Array(buffer, pParams, KERNEL_PARAMS.length).set(KERNEL_PARAMS);
   kernel.amplitude(pData, width, height, factor, options.strength ?? 1, pParams, pMaps);
   // The kernel allocated its maps in there: the memory may have moved.
@@ -616,7 +666,6 @@ function embedInKernel(image: RgbaImage, key: PixelKey, options: EmbedOptions): 
   }
   kernel.apply(pData, width, height, factor, pMaps, pTiles, pX0, pXw, span, pY0, pWy, pRows, pPix, pResult);
   buffer = kernel.memory.buffer;
-  data.set(new Uint8Array(buffer, pData, 4 * width * height));
   const result = new Float64Array(buffer, pResult, 2);
   const mse = result[1]! ? result[0]! / result[1]! : 0;
   return { psnr: mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity };
@@ -995,8 +1044,8 @@ function roomOf(scratch: FoldScratch): { kernel: PixelKernel; room: NonNullable<
     // Whoever gave the memory up has done with it. Where something found no room since, this detection starts in it afresh.
     if (scratch.room || crowded === kernel.epoch()) kernel.reset();
     const cells = 128 * 128;
-    const room = { epoch: kernel.epoch(), acc: kernel.alloc(8 * cells), count: kernel.alloc(4 * cells), grid: kernel.alloc(16 * cells), bins: kernel.alloc(4 * scratch.colBin.length), re: kernel.alloc(8 * cells), im: kernel.alloc(8 * cells), peak: 0 };
-    if (!room.acc || !room.count || !room.grid || !room.bins || !room.re || !room.im) return null;
+    const room = { epoch: kernel.epoch(), acc: kernel.alloc(8 * cells), count: kernel.alloc(4 * cells), grid: kernel.alloc(16 * cells), bins: kernel.alloc(4 * scratch.colBin.length), re: kernel.alloc(8 * cells), im: kernel.alloc(8 * cells), peak: 0, near: kernel.alloc(8 * (2 * cells + 2) + 8 * 32 + 4 * 9 * cells), crossed: false };
+    if (!room.acc || !room.count || !room.grid || !room.bins || !room.re || !room.im || !room.near) return null;
     scratch.room = room;
   }
   return { kernel, room: scratch.room };
@@ -1016,6 +1065,7 @@ function crossInKernel(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number,
   kernel.cross(room.grid, index, keyRe, keyIm, bins, room.re, room.im);
   scratch.re.set(new Float64Array(kernel.memory.buffer, room.re, bins));
   scratch.im.set(new Float64Array(kernel.memory.buffer, room.im, bins));
+  room.crossed = true;
   return true;
 }
 
@@ -1028,6 +1078,7 @@ function crossInKernel(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number,
  */
 function crossSpectrum(w: Whitened, plan: BandPlan, fu: Vec, fv: Vec, n: number, scratch: FoldScratch): void {
   if (crossInKernel(w, plan, fu, fv, n, scratch)) return;
+  if (scratch.room) scratch.room.crossed = false;
   const { acc, count, grid, re, im } = scratch;
   acc.fill(0, 0, n * n);
   count.fill(0, 0, n * n);
@@ -1094,7 +1145,7 @@ interface FoldScratch {
   polishIm: Float64Array;
   colBin: Int32Array;
   /** Where the kernel has its own room for this scratch (see roomOf): the fold's bins, the grid, the cross-spectrum, and the large grid of peakSpectrum once it was asked for. */
-  room?: { epoch: number; acc: number; count: number; grid: number; bins: number; re: number; im: number; peak: number };
+  room?: { epoch: number; acc: number; count: number; grid: number; bins: number; re: number; im: number; peak: number; /** Room for scoreNearZero: running sums, energies, nine shifts and the answer, the turns missing. */ near: number; /** Whether re and im hold the cross-spectrum the scratch holds. */ crossed: boolean };
 }
 
 function foldScratch(width: number): FoldScratch {
@@ -1123,6 +1174,8 @@ function foldScratch(width: number): FoldScratch {
  * all shifts follows from the band's energy.
  */
 function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number, cx = 0, cy = 0): FoldPeak {
+  const near = nearInKernel(plan, scratch, n, cx, cy);
+  if (near) return near;
   const { re, im, sums, energies } = scratch;
   const { fu, fv } = plan;
   const bins = plan.index.length;
@@ -1176,6 +1229,51 @@ function scoreNearZero(plan: BandPlan, scratch: FoldScratch, n: number, cx = 0, 
 /** How far either side of nought the whole turns of scoreNearZero are kept (in 512ths of a turn), and their cos and sin in pairs, made when first asked for. */
 const TURNS = 1 << 16;
 let turnsKept: Float64Array | undefined;
+
+/** What the kernel reads of a plan for scoreNearZero: the frequencies of its bins as whole numbers of 32 bits, and its ranges. */
+const nearPlans = new WeakMap<BandPlan, { fu: Int32Array; fv: Int32Array; ranges: Int32Array }>();
+
+/**
+ * scoreNearZero in the kernel, where the cross-spectrum is still in its memory and every one of the
+ * nine shifts is a whole number of 512ths whose turns are kept (always so for the picture mark's
+ * offsets). A turn not worked out yet is worked out here, as the script works it out, and the reading
+ * made again. Null when it cannot be done there.
+ */
+function nearInKernel(plan: BandPlan, scratch: FoldScratch, n: number, cx: number, cy: number): FoldPeak | null {
+  const room = scratch.room;
+  const kernel = room && room.crossed ? pixelKernel() : null;
+  if (!kernel || !room || room.epoch !== kernel.epoch()) return null;
+  const shifts = new Float64Array(27);
+  for (let dy = -1, s = 0; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++, s++) {
+    const qx = ((dx + cx) * 512) / n, qy = ((dy + cy) * 512) / n;
+    if (dx === 0 && dy === 0 && cx === 0 && cy === 0) { shifts[3 * s + 2] = 1; continue; }
+    if (!Number.isInteger(qx) || !Number.isInteger(qy) || plan.reach * (Math.abs(qx) + Math.abs(qy)) >= TURNS) return null;
+    shifts[3 * s] = qx; shifts[3 * s + 1] = qy;
+  }
+  let runs = nearPlans.get(plan);
+  if (!runs) nearPlans.set(plan, (runs = { fu: Int32Array.from(plan.fu), fv: Int32Array.from(plan.fv), ranges: Int32Array.from(plan.ranges.flat()) }));
+  const turns = (turnsKept ??= new Float64Array(4 * TURNS).fill(Number.NaN));
+  const at = { fu: lodge(kernel, runs.fu), fv: lodge(kernel, runs.fv), ranges: lodge(kernel, runs.ranges), turns: lodge(kernel, turns) };
+  if (!at.fu || !at.fv || !at.ranges || !at.turns) return null;
+  const cells = 128 * 128, sums = room.near, energies = sums + 8 * (cells + 1), out = energies + 8 * (cells + 1), list = out + 8 * 32;
+  new Float64Array(kernel.memory.buffer, out + 16, 27).set(shifts);
+  for (;;) {
+    const lost = kernel.nearzero(room.re, room.im, at.fu, at.fv, plan.index.length, at.ranges, plan.ranges.length, out + 16, at.turns, TURNS, list, sums, energies, out);
+    if (lost === 0) break;
+    // The turns not yet known, worked out as the script works them out, here and in the kernel's copy.
+    const missing = new Int32Array(kernel.memory.buffer, list, -lost), copy = new Float64Array(kernel.memory.buffer, at.turns, 4 * TURNS);
+    for (const q of missing) {
+      const i = 2 * (q + TURNS);
+      if (turns[i] !== turns[i]) {
+        const angle = (2 * Math.PI * q) / 512;
+        turns[i] = Math.cos(angle); turns[i + 1] = Math.sin(angle);
+      }
+      copy[i] = turns[i]!; copy[i + 1] = turns[i + 1]!;
+    }
+  }
+  const answer = new Float64Array(kernel.memory.buffer, out, 2), s = answer[1]!;
+  return { score: answer[0]!, shift: [(s % 3) - 1 + cx, Math.floor(s / 3) - 1 + cy] };
+}
 
 /** Score over every cyclic shift: the copy lost its frame (crop, screen capture). */
 function scoreAllShifts(plan: BandPlan, scratch: FoldScratch, n: number, bands: number, halfTurn: boolean): FoldPeak {
@@ -1353,7 +1451,7 @@ export function detectPixelMark(image: RgbaImage, key: PixelKey, options: Detect
   // The peaks are looked for in a reduced picture; the grid they give is then checked on one
   // sharp enough to still hold the fine part of the mark.
   const sharp = w.factor === 1 ? w : factorFor(image, 1100) === coarse.factor ? coarse : whiten(image, 1100, full);
-  const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse, w);
+  const found = searchByPeaks(coarse, key, scratch, sharp.factor < coarse.factor ? sharp : coarse);
   if (found && found.score >= SEARCH_CUT) {
     return {
       detected: true,
@@ -1420,7 +1518,7 @@ function peakSpectrum(w: Whitened, scratch?: FoldScratch): Spectrum {
   const turns = held ? lodge(held.kernel, turnsFor(n, false)) : 0, rev = held ? lodge(held.kernel, fftPlan(n).rev) : 0;
   if (held && !held.room.peak) held.room.peak = held.kernel.alloc(16 * n * n);
   const compiled = held && turns && rev && held.room.peak ? held : null;
-  const grid = compiled ? new Float64Array(compiled.kernel.memory.buffer, compiled.room.peak, 2 * n * n).fill(0) : new Float64Array(2 * n * n);
+  let grid = compiled ? new Float64Array(compiled.kernel.memory.buffer, compiled.room.peak, 2 * n * n).fill(0) : new Float64Array(2 * n * n);
   // A picture longer than the grid contributes its centre.
   const offX = Math.max(0, Math.floor((w.width - n) / 2));
   const offY = Math.max(0, Math.floor((w.height - n) / 2));
@@ -1440,8 +1538,21 @@ function peakSpectrum(w: Whitened, scratch?: FoldScratch): Spectrum {
   for (let y = 0; y < ch; y++) {
     for (let x = 0; x < cw; x++) grid[2 * (y * n + x)] = w.values[(y + offY) * w.width + x + offX]! * wx[x]! * wy[y]!;
   }
-  if (compiled) compiled.kernel.fft2(compiled.room.peak, n, 0, turns, rev);
-  else fft2d(grid, n);
+  if (compiled) {
+    const { kernel } = compiled;
+    kernel.fft2(compiled.room.peak, n, 0, turns, rev);
+    // The kernel flattens it too; what it made is copied out and known to be in its memory, for the searches that read it there.
+    const at = { power: kernel.alloc(4 * n * n), peaks: kernel.alloc(4 * n * n), stats: kernel.alloc(16) };
+    if (at.power && at.peaks && at.stats && at.peaks + 4 * n * n <= KERNEL_ROOM && kernel.spectrum(compiled.room.peak, n, at.power, at.peaks, at.stats)) {
+      const buffer = kernel.memory.buffer, epoch = kernel.epoch();
+      const power = new Float32Array(n * n), peaks = new Float32Array(n * n);
+      power.set(new Float32Array(buffer, at.power, n * n)); peaks.set(new Float32Array(buffer, at.peaks, n * n));
+      lodgings.set(power, { epoch, at: at.power }); lodgings.set(peaks, { epoch, at: at.peaks });
+      const stats = new Float64Array(buffer, at.stats, 2);
+      return { n, power, peaks, peakMean: stats[0]!, peakSpread: stats[1]! };
+    }
+    grid = new Float64Array(kernel.memory.buffer, compiled.room.peak, 2 * n * n);
+  } else fft2d(grid, n);
   const power = new Float32Array(n * n);
   const half = n / 2;
   const sums = new Float64Array(half + 2);
@@ -1538,7 +1649,19 @@ const MIN_PEAK_RADIUS = 24;
 const MIN_PEAK_RADIUS_SQ = MIN_PEAK_RADIUS * MIN_PEAK_RADIUS;
 
 /** How many turned grids the search hands on to be checked by folding. */
-const SQUARE_GRIDS_KEPT = 12;
+const SQUARE_GRIDS_KEPT = 4;
+
+/** The shorter side, at most, of the picture the synchronisation peaks of a placed mark are looked for in. */
+const PEAKS_SHORT = 400;
+
+/** Degrees between the turns of the constellation searchSquareGrids reads. */
+const SQUARE_STEP = 1;
+
+/** How many of the strongest points of the spectrum searchAnyGrids pairs up. */
+const STRONG_POINTS = 24;
+
+/** How many grids of searchAnyGrids are checked by folding. */
+const ANY_GRIDS_CHECKED = 2;
 
 /** A peak far above its ring counts no more than this: one line of the picture must not outvote the constellation. */
 const PEAK_CAP = 24;
@@ -1623,7 +1746,7 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
   const split = key.coarseSync;
   const coarseEnough = enough(split);
   const fineEnough = enough(count - split);
-  const step = (0.5 * Math.PI) / 180;
+  const step = (SQUARE_STEP * Math.PI) / 180;
   const inverses: number[] = [];
   for (let period = minPeriod; period <= maxPeriod; period *= 1.01) inverses.push(1 / period);
   const periods = inverses.length, even = periods + (periods & 1);
@@ -1679,12 +1802,32 @@ function searchSquareGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number,
   return best;
 }
 
+/** The grids a kernel's search kept: length entries of score, fu, fv at `at` in its memory. */
+function gridsAt(kernel: PixelKernel, at: number, length: number): GridCandidate[] {
+  const list = new Float64Array(kernel.memory.buffer, at, 5 * length);
+  return Array.from({ length }, (_, k) => ({ score: list[5 * k]!, fu: [list[5 * k + 1]!, list[5 * k + 2]!] as Vec, fv: [list[5 * k + 3]!, list[5 * k + 4]!] as Vec }));
+}
+
+/** The key's synchronisation points as the kernel reads them: u and v each in a run of their own. */
+const syncRuns = new WeakMap<PixelKey, { u: Float64Array; v: Float64Array }>();
+function syncOf(key: PixelKey): { u: Float64Array; v: Float64Array } {
+  let runs = syncRuns.get(key);
+  if (!runs) syncRuns.set(key, (runs = { u: Float64Array.from(key.sync, (p) => p[0]), v: Float64Array.from(key.sync, (p) => p[1]) }));
+  return runs;
+}
+
 /**
  * Upright grids only (also turned by a quarter and mirrored): what a screen capture, a
  * reduced copy and a crop hold. One unknown, the period, instead of period and angle, so far
  * fewer chance fits and a fainter constellation still stands out.
  */
 function searchUprightGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, maxPeriod: number): GridCandidate[] {
+  const kernel = pixelKernel();
+  if (kernel) {
+    const runs = syncOf(key);
+    const at = { peaks: lodge(kernel, spectrum.peaks), u: lodge(kernel, runs.u), v: lodge(kernel, runs.v), best: kernel.alloc(8 * 5 * 4) };
+    if (at.peaks && at.u && at.v && at.best) return gridsAt(kernel, at.best, kernel.upgrids(at.peaks, spectrum.n, at.u, at.v, key.sync.length, key.coarseSync, minPeriod, maxPeriod, spectrum.peakMean, MIN_PEAK_RADIUS_SQ, PEAK_CAP, 4, at.best));
+  }
   const best: GridCandidate[] = [];
   for (const [ux, uy] of [[1, 0], [0, 1]] as const) {
     for (const mirror of [1, -1]) {
@@ -1708,6 +1851,18 @@ function searchUprightGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number
 function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, maxPeriod: number): GridCandidate[] {
   const { n, power } = spectrum;
   const half = n / 2;
+  // The kernel does it all: the strongest points, every pair of them and the best grids kept.
+  const kernel = pixelKernel();
+  if (kernel) {
+    const runs = syncOf(key);
+    const at = { power: lodge(kernel, power), peaks: lodge(kernel, spectrum.peaks), u: lodge(kernel, runs.u), v: lodge(kernel, runs.v), strong: kernel.alloc(8 * 3 * STRONG_POINTS), best: kernel.alloc(8 * 5 * 6) };
+    if (at.power && at.peaks && at.u && at.v && at.strong && at.best) {
+      const split = key.coarseSync;
+      const count = kernel.maxima(at.power, n, MIN_PEAK_RADIUS_SQ, 6, STRONG_POINTS, at.strong);
+      const length = kernel.anygrids(at.peaks, n, at.strong, count, at.u, at.v, key.sync.length, split, Math.max(1, Math.round(split / SYNC_PEAKS_BASE)), 1 / maxPeriod, 1 / minPeriod, spectrum.peakMean, MIN_PEAK_RADIUS_SQ, PEAK_CAP, 6, at.best);
+      return gridsAt(kernel, at.best, length);
+    }
+  }
   // Strongest local maxima of the upper half-plane (the lower half mirrors it).
   const found: Array<{ x: number; y: number; value: number }> = [];
   for (let ky = 0; ky < half - 2; ky++) {
@@ -1728,7 +1883,7 @@ function searchAnyGrids(spectrum: Spectrum, key: PixelKey, minPeriod: number, ma
     }
   }
   found.sort((p, q) => q.value - p.value);
-  const strong = found.slice(0, 48);
+  const strong = found.slice(0, STRONG_POINTS);
   const best: GridCandidate[] = [];
   const minF = 1 / maxPeriod;
   const maxF = 1 / minPeriod;
@@ -1870,11 +2025,11 @@ function refineGrid(w: Whitened, key: PixelKey, scratch: FoldScratch, start: Gri
   return best;
 }
 
-function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w, middle?: Whitened & { factor: number }): PeakSearchResult | null {
+function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, sharp: Whitened & { factor: number } = w): PeakSearchResult | null {
   if (key.coarseSync < enough(SYNC_PEAKS_BASE) || key.sync.length - key.coarseSync < enough(SYNC_PEAKS_BASE)) return null;
-  let spectrum = peakSpectrum(w, scratch);
+  const spectrum = peakSpectrum(w, scratch);
   /** What the spectrum in use was taken from; candidate grids are in its pixels. */
-  let from = w;
+  const from = w;
   const maxPeriod = Math.max(w.width, w.height) * 1.5;
   const minPeriod = 24;
   let best: PeakSearchResult | null = null;
@@ -1899,20 +2054,11 @@ function searchByPeaks(w: Whitened & { factor: number }, key: PixelKey, scratch:
     }
     return false;
   };
+  // (An upright copy is not looked for once more in a sharper picture than the reduced one: a second
+  // transform of the spectrum's size, and what an upright copy is read by first is its frame.)
   if (consider(searchUprightGrids(spectrum, key, minPeriod, maxPeriod))) return best;
-  const reduced = spectrum;
-  if (middle && middle.factor < w.factor) {
-    // The reduced picture has lost the fine peaks. An upright copy is looked for once more in a
-    // sharper one (its middle, when it is larger than the transform), where they still stand.
-    spectrum = peakSpectrum(middle, scratch);
-    from = middle;
-    const found = consider(searchUprightGrids(spectrum, key, minPeriod, Math.max(middle.width, middle.height) * 1.5));
-    spectrum = reduced;
-    from = w;
-    if (found) return best;
-  }
   if (consider(searchSquareGrids(spectrum, key, minPeriod, maxPeriod))) return best;
-  consider(searchAnyGrids(spectrum, key, minPeriod, maxPeriod).slice(0, 4));
+  consider(searchAnyGrids(spectrum, key, minPeriod, maxPeriod).slice(0, ANY_GRIDS_CHECKED));
   return best;
 }
 
@@ -2021,8 +2167,18 @@ function readAspect(w: Whitened & { factor: number }, key: PixelKey, scratch: Fo
   return { near, all: everyShift ? { ...scoreAllShifts(plan, scratch, n, plan.ranges.length, false), period, n } : null };
 }
 
+/** whiten() of a picture, kept by its luminance for as long as that is kept: a quick reading and the full one after it whiten once. */
+const whitenings = new WeakMap<Float32Array, Map<number, Whitened & { factor: number }>>();
+function whitenedOf(image: RgbaImage, maxShort: number, full: Float32Array): Whitened & { factor: number } {
+  let kept = whitenings.get(full);
+  if (!kept) whitenings.set(full, (kept = new Map()));
+  let w = kept.get(maxShort);
+  if (!w) kept.set(maxShort, (w = whiten(image, maxShort, full)));
+  return w;
+}
+
 /** The frame tests: the copy's own proportions first, then the usual ones (a stretched copy). */
-function readFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>): FrameReading {
+function readFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>, ownOnly = false, others = w): FrameReading {
   const blank: Reading = { score: -Infinity, shift: [0, 0], period: [0, 0], n: 0 };
   const reading: FrameReading = { own: blank, aligned: { ...blank, aspect: 0 }, all: null };
   const tried = new Set<string>();
@@ -2035,13 +2191,14 @@ function readFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: Fol
     const id = `${px.toFixed(2)}:${py.toFixed(2)}`;
     if (tried.has(id)) continue;
     tried.add(id);
-    const read = readAspect(w, key, scratch, aspect, offsets, isOwn);
+    const read = readAspect(isOwn ? w : others, key, scratch, aspect, offsets, isOwn);
     if (!read) continue;
     if (isOwn) {
       reading.own = read.near;
       reading.all = read.all;
     }
     if (read.near.score > reading.aligned.score) reading.aligned = { ...read.near, aspect };
+    if (ownOnly) break;
   }
   return reading;
 }
@@ -2079,8 +2236,8 @@ interface FrameVerdict {
  * A copy that kept the whole picture, standing upright: is the mark there, and is it where the
  * copy's content says? `looks`: how many times over the expected offsets are being asked (ways round).
  */
-function judgeFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>, ways = 1): FrameVerdict {
-  const frame = readFrame(w, key, scratch, offsets);
+function judgeFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: FoldScratch, offsets: Array<[number, number]>, ways = 1, ownOnly = false, others = w): FrameVerdict {
+  const frame = readFrame(w, key, scratch, offsets, ownOnly, others);
   const frameCut = listCut(FRAME_CUT, offsets.length * ways);
   const alignedCut = listCut(ALIGNED_CUT, offsets.length * ways);
   const tests: Array<[number, number]> = [[offsets.length ? frame.own.score : 0, frameCut], [offsets.length ? frame.aligned.score : 0, alignedCut], [frame.all?.score ?? 0, OWN_ALL_CUT]];
@@ -2109,17 +2266,21 @@ function judgeFrame(w: Whitened & { factor: number }, key: PixelKey, scratch: Fo
  * Looks for the mark of `key` in `image`, written at an offset its picture decided, and says
  * whether it lies where this copy's content says it should (`bound`).
  */
-export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFor: OffsetsFor, options: { everyOrientation?: boolean; /** The picture's luminance, when the caller has it. */ luma?: Float32Array } = {}): PlacedPixelMarkResult {
+export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFor: OffsetsFor, options: { everyOrientation?: boolean; /** The picture's luminance, when the caller has it. */ luma?: Float32Array; /** Only the copy's own frame, at its own proportions: what a copy read as it is binds by. Not bound, the reading is not finished. */ quick?: boolean } = {}): PlacedPixelMarkResult {
   const none: PlacedPixelMarkResult = { detected: false, bound: false, score: 0, mode: "none", cut: SEARCH_CUT, keyId: key.id };
   if (Math.min(image.width, image.height) < 48) return none;
 
   // 1. The copy kept the frame.
   pixelKernel()?.reset(); // a detection begins: what the last one put in the kernel's memory is given up
   const full = options.luma ?? luminance(image);
-  const w = whiten(image, 640, full);
+  const w = whitenedOf(image, 640, full);
   const scratch = foldScratch(Math.max(w.width, w.height, image.width, image.height));
   const offsets = offsetsFor(0);
-  const upright = judgeFrame(w, key, scratch, offsets);
+  // The copy's own proportions are read on `w`; the usual others (a stretched copy) and the searches
+  // after on a picture of a short side of 400 or under, a quarter of the work of a full 832.
+  const coarse = factorFor(image, PEAKS_SHORT) === w.factor ? w : whitenedOf(image, PEAKS_SHORT, full);
+  const upright = judgeFrame(w, key, scratch, offsets, 1, options.quick, coarse);
+  if (options.quick && !upright.bound) return none;
   if (upright.found) {
     return { detected: true, bound: upright.bound, score: upright.score, mode: "aligned", period: upright.period, cut: upright.cut, keyId: key.id, offset: upright.offset, listed: offsets.length, ...(upright.bound ? { orientation: 0 } : {}) };
   }
@@ -2134,7 +2295,8 @@ export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFo
   let cut = { score: -Infinity, period: 0 };
   for (const short of USUAL_SHORT_SIDES) {
     const period = short / TILES_PER_SHORT_SIDE / w.factor;
-    if (period < 96 || period > 2 * Math.max(w.width, w.height)) continue;
+    // A piece of a picture is no larger than the picture: its short side is the picture's or less.
+    if (period < 96 || period > 2 * Math.max(w.width, w.height) || short < Math.min(image.width, image.height)) continue;
     const plan = bandPlan(key, 128);
     crossSpectrum(w, plan, [1 / period, 0], [0, 1 / period], 128, scratch);
     const peak = scoreAllShifts(plan, scratch, 128, plan.ranges.length, false);
@@ -2156,10 +2318,8 @@ export function detectPlacedPixelMark(image: RgbaImage, key: PixelKey, offsetsFo
 
   // 2. Unknown geometry: the synchronisation peaks give the tile grid (as before). A picture
   // reduced by the same factor is the same picture: it is whitened once.
-  const coarse = factorFor(image, 448) === w.factor ? w : whiten(image, 448, full);
-  const sharp = w.factor === 1 ? w : factorFor(image, 1100) === coarse.factor ? coarse : whiten(image, 1100, full);
-  const onSharp = sharp.factor < coarse.factor ? sharp : coarse;
-  const found = searchByPeaks(coarse, key, scratch, onSharp, w);
+  // The grids the peaks give are checked on the sharper picture, where the fine part of the mark still is.
+  const found = searchByPeaks(coarse, key, scratch, w.factor < coarse.factor ? w : coarse);
   tests.push([found?.score ?? 0, SEARCH_CUT]);
   const searched = found !== null && found.score >= SEARCH_CUT;
   // The ways round a whole picture can lie that this copy has not been read in yet.

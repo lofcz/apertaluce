@@ -9,17 +9,25 @@
  * Keyed: whoever does not hold the key cannot tell which side of a threshold a picture falls on,
  * so a picture cannot be chosen or retouched to share another's bits without asking a detector.
  */
+import { pixelKernel, type PixelKernel } from "./kernel.ts";
 import type { RgbaImage } from "./mark.ts";
 
 export const SIZE = 64;
 
-/** The picture as 64×64 brightnesses (area average; transparent reads as white), or null for one too small or too uniform. */
-export function reduce(image: RgbaImage): Float64Array | null {
-  const { data, width, height } = image;
+/**
+ * The picture as 64×64 brightnesses (area average; transparent reads as white), or null for one too
+ * small or too uniform. compiled: the pixel loop is run by the compiled kernel where there is one
+ * (the same numbers); it gives up whatever the kernel's memory held. Or the picture is already in
+ * that kernel's memory at `at` (image.data is not read) and what is there is kept.
+ */
+export function reduce(image: RgbaImage, compiled: boolean | { kernel: PixelKernel; at: number } = false): Float64Array | null {
+  const { width, height } = image;
+  const held = typeof compiled === "object" ? compiled : null;
+  const data = held ? new Uint8Array(held.kernel.memory.buffer, held.at, 4 * width * height) : image.data;
   if (width < 32 || height < 32) return null;
   // Each pixel is shared between the bins it overlaps (exact area average): a mirrored or resampled
   // copy then reduces to the same grid, which a floor() of the pixel index does not give.
-  const spread = (length: number): { bin: Int32Array; share: Float64Array; from: Int32Array } => {
+  const spread = (length: number): Spread => {
     const bin: number[] = [];
     const share: number[] = [];
     const from = new Int32Array(length + 1);
@@ -36,13 +44,16 @@ export function reduce(image: RgbaImage): Float64Array | null {
   };
   const cols = spread(width);
   const rows = spread(height);
-  const reduced = new Float64Array(SIZE * SIZE);
+  const done = compiled ? reduceInKernel(data, width, height, cols, rows, held) : null;
+  const reduced = done ?? new Float64Array(SIZE * SIZE);
   const row = new Float64Array(SIZE);
-  for (let y = 0; y < height; y++) {
+  // Where the kernel had no room it may still have grown: the picture is read from its memory as it now is.
+  const pixels = held && !done ? new Uint8Array(held.kernel.memory.buffer, held.at, 4 * width * height) : data;
+  for (let y = 0; y < height && !done; y++) {
     row.fill(0);
     for (let x = 0, p = 4 * y * width; x < width; x++, p += 4) {
-      const alpha = data[p + 3]! / 255;
-      const luma = (0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!) * alpha + 255 * (1 - alpha);
+      const alpha = pixels[p + 3]! / 255;
+      const luma = (0.299 * pixels[p]! + 0.587 * pixels[p + 1]! + 0.114 * pixels[p + 2]!) * alpha + 255 * (1 - alpha);
       for (let k = cols.from[x]!; k < cols.from[x + 1]!; k++) row[cols.bin[k]!]! += luma * cols.share[k]!;
     }
     for (let k = rows.from[y]!; k < rows.from[y + 1]!; k++) {
@@ -59,6 +70,64 @@ export function reduce(image: RgbaImage): Float64Array | null {
   }
   if (max - min < 6) return null;
   return reduced;
+}
+
+interface Spread { bin: Int32Array; share: Float64Array; from: Int32Array }
+
+/** The pixel loop of reduce in the compiled kernel; null where there is none or it has no room. held: the picture is in its memory already. */
+function reduceInKernel(data: Uint8Array | Uint8ClampedArray, width: number, height: number, cols: Spread, rows: Spread, held: { kernel: PixelKernel; at: number } | null): Float64Array | null {
+  if (width * height > 16_000_000) return null;
+  const kernel = held ? held.kernel : pixelKernel();
+  if (!kernel) return null;
+  if (!held) kernel.reset();
+  const at = [held ? 0 : 4 * width * height, 4 * cols.bin.length, 8 * cols.share.length, 4 * cols.from.length, 4 * rows.bin.length, 8 * rows.share.length, 4 * rows.from.length, 8 * SIZE, 8 * SIZE * SIZE, 8 * width, 4 * cols.bin.length, 4 * (SIZE + 1)].map((bytes) => kernel.alloc(bytes));
+  if (held) at[0] = held.at;
+  if (at.some((p) => !p)) return null;
+  const [pData, pCbin, pCshare, pCfrom, pRbin, pRshare, pRfrom, pRow, pReduced, pLuma, pKx, pStart] = at as [number, number, number, number, number, number, number, number, number, number, number, number];
+  const buffer = kernel.memory.buffer;
+  if (!held) new Uint8Array(buffer, pData, 4 * width * height).set(data.subarray(0, 4 * width * height));
+  new Int32Array(buffer, pCbin, cols.bin.length).set(cols.bin);
+  new Float64Array(buffer, pCshare, cols.share.length).set(cols.share);
+  new Int32Array(buffer, pCfrom, cols.from.length).set(cols.from);
+  new Int32Array(buffer, pRbin, rows.bin.length).set(rows.bin);
+  new Float64Array(buffer, pRshare, rows.share.length).set(rows.share);
+  new Int32Array(buffer, pRfrom, rows.from.length).set(rows.from);
+  kernel.lightReduce(pData, width, height, pCbin, pCshare, pCfrom, pRbin, pRshare, pRfrom, SIZE, pRow, pReduced, pLuma, pKx, pStart);
+  return new Float64Array(buffer, pReduced, SIZE * SIZE).slice();
+}
+
+/**
+ * reduce from a model of the picture (./large.ts): the brightness of each block of f x f pixels
+ * (ws x hs blocks of a width x height picture) and its alpha as a share, each block taken as even
+ * all over. The same area average, to within what varies inside a block.
+ */
+export function reduceFrom(level: Float32Array, alpha: Float32Array, ws: number, hs: number, f: number, width: number, height: number): Float64Array | null {
+  if (width < 32 || height < 32) return null;
+  const spread = (blocks: number, length: number): { bin: number[]; share: number[]; from: Int32Array } => {
+    const bin: number[] = [], share: number[] = [], from = new Int32Array(blocks + 1);
+    for (let b = 0; b < blocks; b++) {
+      const lo = (b * f * SIZE) / length, hi = (Math.min(length, (b + 1) * f) * SIZE) / length;
+      for (let k = Math.floor(lo + 1e-9); k < hi - 1e-9 && k < SIZE; k++) { bin.push(k); share.push(Math.min(hi, k + 1) - Math.max(lo, k)); }
+      from[b + 1] = bin.length;
+    }
+    return { bin, share, from };
+  };
+  const cols = spread(ws, width), rows = spread(hs, height);
+  const reduced = new Float64Array(SIZE * SIZE), row = new Float64Array(SIZE);
+  for (let Y = 0; Y < hs; Y++) {
+    row.fill(0);
+    for (let X = 0; X < ws; X++) {
+      const a = alpha[Y * ws + X]!, v = level[Y * ws + X]! * a + 255 * (1 - a);
+      for (let k = cols.from[X]!; k < cols.from[X + 1]!; k++) row[cols.bin[k]!]! += v * cols.share[k]!;
+    }
+    for (let k = rows.from[Y]!; k < rows.from[Y + 1]!; k++) {
+      const base = rows.bin[k]! * SIZE, s = rows.share[k]!;
+      for (let i = 0; i < SIZE; i++) reduced[base + i]! += row[i]! * s;
+    }
+  }
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < reduced.length; i++) { if (reduced[i]! < min) min = reduced[i]!; if (reduced[i]! > max) max = reduced[i]!; }
+  return max - min < 6 ? null : reduced;
 }
 
 /**

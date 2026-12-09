@@ -129,35 +129,29 @@ export function cellMeans(s: Float64Array, w: number, h: number, K: number, f: F
 const GRID = 16;
 const GRID_BITS = 4;
 
-/** Applies the field as a change of light (every channel by the same factor); writes the new luma. */
-function apply(src: Uint8Array | Uint8ClampedArray, dst: Uint8Array | Uint8ClampedArray, w: number, h: number, c: Float64Array, gw: number, yOut: Float32Array, hide?: Float32Array): void {
-  // With hide, the field is a share of what each pixel hides, and the change is diffused: a pixel
-  // takes a whole number of levels and hands what is left of its share to the pixels after it
-  // (Floyd and Steinberg's weights, rows alternately from either end). A change of a part of a
-  // level then moves the mean by that part, as scattered single levels, where rounding would give
-  // nothing up to half a level and a plateau with an edge around it from there on.
-  const diffuse = hide !== undefined;
-  let here = diffuse ? new Float32Array(w + 2) : null, below = diffuse ? new Float32Array(w + 2) : null;
+/**
+ * Applies the field as a change of light (every channel by the same factor); writes the new luma.
+ * here, below (w + 2 floats) and row (gw doubles) are room to work in.
+ */
+function apply(src: Uint8Array | Uint8ClampedArray, dst: Uint8Array | Uint8ClampedArray, w: number, h: number, c: Float64Array, gw: number, yOut: Float32Array, hide: Float32Array | undefined, here: Float32Array, below: Float32Array, row: Float64Array): void {
+  // With hide, the field is a share of what each pixel hides, and each pixel takes a whole number
+  // of levels: its share rounded up or down against a threshold that walks the plane (dither). A
+  // change of a part of a level then moves the mean by that part, as scattered single levels,
+  // where rounding would give nothing up to half a level and a plateau with an edge around it from
+  // there on. The thresholds are the plane's R2 sequence, which leaves no pattern of its own and
+  // spreads evenly at every scale, so a cell's mean is that of its field; unlike error diffusion
+  // no pixel waits for the one before it.
+  void here; void below;
   // The field along one row of pixels: its control points first, then between them.
-  const row = new Float64Array(gw);
   for (let y = 0; y < h; y++) {
     const v = (y + 0.5) / GRID, jy = Math.floor(v), fy = v - jy;
     const r0 = jy * gw, r1 = r0 + gw;
     for (let i = 0; i < gw; i++) row[i] = c[r0 + i]! * (1 - fy) + c[r1 + i]! * fy;
-    const back = diffuse && (y & 1) === 1, dir = back ? -1 : 1;
-    let ahead = 0;
-    if (below) below.fill(0);
-    for (let n = 0; n < w; n++) {
-      const x = back ? w - 1 - n : n;
+    const ty = Math.imul(y, R2_Y);
+    for (let x = 0; x < w; x++) {
       const i = x >> GRID_BITS, fx = ((x & (GRID - 1)) + 0.5) / GRID;
       let shift = row[i]! * (1 - fx) + row[i + 1]! * fx;
-      if (here && below) {
-        const want = shift * hide![y * w + x]! + ahead + here[x + 1]!;
-        shift = Math.floor(want + 0.5);
-        const rest = want - shift;
-        ahead = rest * 0.4375;
-        below[x + 1 - dir]! += rest * 0.1875; below[x + 1]! += rest * 0.3125; below[x + 1 + dir]! += rest * 0.0625;
-      }
+      if (hide) shift = Math.floor(shift * hide[y * w + x]! + ((Math.imul(x, R2_X) + ty) >>> 0) / 4294967296);
       const p = 4 * (y * w + x);
       const r = src[p]!, g = src[p + 1]!, b = src[p + 2]!;
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -171,9 +165,12 @@ function apply(src: Uint8Array | Uint8ClampedArray, dst: Uint8Array | Uint8Clamp
       dst[p] = R; dst[p + 1] = G; dst[p + 2] = B;
       yOut[y * w + x] = 0.299 * R + 0.587 * G + 0.114 * B;
     }
-    if (here && below) { const swap = here; here = below; below = swap; }
   }
 }
+
+/** The steps of the plane's R2 sequence in 32-bit fixed point (1/phi2 and 1/phi2 squared, phi2 the plastic number). */
+const R2_X = 3242174889 | 0;
+const R2_Y = 2447445414 | 0;
 
 /** The share of the strongest step of brightness beside a pixel that the pixel may be moved by, over what a flat pixel may, and the most of it. */
 const EDGE_SHARE = 0.25;
@@ -189,8 +186,7 @@ const HOLDS = 3;
  * steps all over. What a whole cell can gain is the mean of this over the cell: next to nothing
  * on a clear sky, most of a lattice step on a line of text.
  */
-export function hidden(y: Float32Array, w: number, h: number, quiet: number, edge: readonly [number, number] = [EDGE_SHARE, EDGE_MOST]): Float32Array {
-  const step = new Float32Array(w * h), wide = new Float32Array(w * h), out = new Float32Array(w * h);
+export function hidden(y: Float32Array, w: number, h: number, quiet: number, edge: readonly [number, number] = [EDGE_SHARE, EDGE_MOST], step: Float32Array = new Float32Array(w * h), wide: Float32Array = new Float32Array(w * h), out: Float32Array = new Float32Array(w * h)): Float32Array {
   for (let j = 0; j < h; j++) {
     const up = j > 0 ? -w : 0, down = j < h - 1 ? w : 0;
     for (let i = 0; i < w; i++) {
@@ -231,50 +227,69 @@ function latticePoint(mean: number, offset: number, step: number, room = 1, top 
 }
 
 /** Integral of the control point i's tent (one at i * GRID, nought a GRID away) from x0 to x1. */
-function tent(i: number, x0: number, x1: number): number {
+function tent(i: number, x0: number, x1: number, grid = GRID): number {
   const area = (x: number): number => {
-    const t = Math.max(-1, Math.min(1, x / GRID - i));
+    const t = Math.max(-1, Math.min(1, x / grid - i));
     return t < 0 ? ((1 + t) * (1 + t)) / 2 : 0.5 + t - (t * t) / 2;
   };
-  return GRID * (area(x1) - area(x0));
+  return grid * (area(x1) - area(x0));
 }
 
 /** One cell whose mean is measured: what each control point adds to it (sparse), and what it lacks. */
 interface Measure { at: Int32Array; weight: Float64Array; x0: number; y0: number; x1: number; y1: number; target: number; trust: number }
 
-function measure(x0: number, y0: number, x1: number, y1: number, gw: number, target: number, trust: number, hide?: Float32Array, w = 0, h = 0): Measure {
-  const at: number[] = [], weight: number[] = [];
+/** The control points a cell's weights through what its pixels hide may fall on: from (i0, j0), cols x rows of them. */
+function extent(x0: number, y0: number, x1: number, y1: number, grid = GRID): [i0: number, j0: number, cols: number, rows: number] {
+  const i0 = Math.floor((Math.max(0, x0) + 0.5) / grid - 1), j0 = Math.floor((Math.max(0, y0) + 0.5) / grid - 1);
+  return [i0, j0, Math.ceil(x1 / grid) - i0 + 2, Math.ceil(y1 / grid) - j0 + 2];
+}
+
+/** The most weights a cell can have, either way it is measured. */
+function most(x0: number, y0: number, x1: number, y1: number, grid = GRID): number {
+  const [, , cols, rows] = extent(x0, y0, x1, y1, grid);
+  return Math.max(cols * rows, (Math.ceil(x1 / grid) - Math.floor(x0 / grid) + 1) * (Math.ceil(y1 / grid) - Math.floor(y0 / grid) + 1));
+}
+
+function measure(d: Desk, x0: number, y0: number, x1: number, y1: number, target: number, trust: number, hide?: Float32Array): Measure {
+  const { w, h, gw, to, weight, grid } = d;
+  // The weights go straight to their place in the cells' sparse matrix (see solve): the cells are measured in their order.
+  const from = d.used;
+  let n = 0;
   const area = (x1 - x0) * (y1 - y0);
   if (hide) {
     // The field counts at each pixel for what the pixel hides: summed pixel by pixel, each for the part of it in the cell.
-    const i0 = Math.floor((Math.max(0, x0) + 0.5) / GRID - 1), j0 = Math.floor((Math.max(0, y0) + 0.5) / GRID - 1);
-    const cols = Math.ceil(x1 / GRID) - i0 + 2, rows = Math.ceil(y1 / GRID) - j0 + 2;
-    const sum = new Float64Array(cols * rows);
-    for (let py = Math.max(0, Math.floor(y0)); py < Math.min(h, Math.ceil(y1)); py++) {
-      const cy = Math.min(py + 1, y1) - Math.max(py, y0);
-      if (cy <= 0) continue;
-      const v = (py + 0.5) / GRID, jy = Math.floor(v), fy = v - jy, r = (jy - j0) * cols;
-      for (let px = Math.max(0, Math.floor(x0)); px < Math.min(w, Math.ceil(x1)); px++) {
-        const cx = Math.min(px + 1, x1) - Math.max(px, x0);
-        if (cx <= 0) continue;
-        const u = (px + 0.5) / GRID, ix = Math.floor(u), fx = u - ix, q = r + ix - i0;
-        const m = hide[py * w + px]! * cx * cy;
-        sum[q]! += m * (1 - fx) * (1 - fy); sum[q + 1]! += m * fx * (1 - fy);
-        sum[q + cols]! += m * (1 - fx) * fy; sum[q + cols + 1]! += m * fx * fy;
+    const [i0, j0, cols, rows] = extent(x0, y0, x1, y1, grid);
+    if (d.kernel && cols * rows <= d.sum.length) n = d.kernel.lightMeasure(d.at.hide!, w, h, x0, y0, x1, y1, i0, j0, cols, rows, d.at.sum!, gw, d.at.to! + 4 * from, d.at.weight! + 8 * from, Math.log2(grid));
+    else {
+      const sum = cols * rows <= d.sum.length ? d.sum : new Float64Array(cols * rows);
+      sum.fill(0, 0, cols * rows);
+      for (let py = Math.max(0, Math.floor(y0)); py < Math.min(h, Math.ceil(y1)); py++) {
+        const cy = Math.min(py + 1, y1) - Math.max(py, y0);
+        if (cy <= 0) continue;
+        const v = (py + 0.5) / grid, jy = Math.floor(v), fy = v - jy, r = (jy - j0) * cols;
+        for (let px = Math.max(0, Math.floor(x0)); px < Math.min(w, Math.ceil(x1)); px++) {
+          const cx = Math.min(px + 1, x1) - Math.max(px, x0);
+          if (cx <= 0) continue;
+          const u = (px + 0.5) / grid, ix = Math.floor(u), fx = u - ix, q = r + ix - i0;
+          const m = hide[py * w + px]! * cx * cy;
+          sum[q]! += m * (1 - fx) * (1 - fy); sum[q + 1]! += m * fx * (1 - fy);
+          sum[q + cols]! += m * (1 - fx) * fy; sum[q + cols + 1]! += m * fx * fy;
+        }
+      }
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) if (sum[j * cols + i]! > 0) { to[from + n] = (j + j0) * gw + i + i0; weight[from + n] = sum[j * cols + i]! / area; n++; }
+    }
+  } else {
+    for (let j = Math.floor(y0 / grid); j <= Math.ceil(y1 / grid); j++) {
+      const wy = tent(j, y0, y1, grid);
+      if (wy <= 0) continue;
+      for (let i = Math.floor(x0 / grid); i <= Math.ceil(x1 / grid); i++) {
+        const wx = tent(i, x0, x1, grid);
+        if (wx > 0) { to[from + n] = j * gw + i; weight[from + n] = (wx * wy) / area; n++; }
       }
     }
-    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) if (sum[j * cols + i]! > 0) { at.push((j + j0) * gw + i + i0); weight.push(sum[j * cols + i]! / area); }
-    return { at: Int32Array.from(at), weight: Float64Array.from(weight), x0, y0, x1, y1, target, trust };
   }
-  for (let j = Math.floor(y0 / GRID); j <= Math.ceil(y1 / GRID); j++) {
-    const wy = tent(j, y0, y1);
-    if (wy <= 0) continue;
-    for (let i = Math.floor(x0 / GRID); i <= Math.ceil(x1 / GRID); i++) {
-      const wx = tent(i, x0, x1);
-      if (wx > 0) { at.push(j * gw + i); weight.push((wx * wy) / area); }
-    }
-  }
-  return { at: Int32Array.from(at), weight: Float64Array.from(weight), x0, y0, x1, y1, target, trust };
+  d.used = from + n;
+  return { at: to.subarray(from, from + n), weight: weight.subarray(from, from + n), x0, y0, x1, y1, target, trust };
 }
 
 /**
@@ -284,32 +299,39 @@ function measure(x0: number, y0: number, x1: number, y1: number, gw: number, tar
  * the weight on the field decides, and both are met in part. dear: how many times the weight on
  * the field counts at each control point. from: the field as it stands is where the steps begin.
  */
-function solve(cells: Measure[], lack: Float64Array, n: number, slack: number, c: Float64Array, dear?: Float32Array, from = false): void {
+function solve(d: Desk, count: number, lack: Float64Array, n: number, slack: number, c: Float64Array, dear?: Float32Array, from = false): void {
+  // The cells as rows of a sparse matrix: row m's weights are weight[off[m]] to weight[off[m + 1]], on control points to[...].
+  const { off, to, weight, trust } = d;
+  if (d.kernel) {
+    d.lack.set(lack.subarray(0, count));
+    d.kernel.lightSolve(d.at.off!, d.at.to!, d.at.weight!, d.at.trust!, count, d.at.lack!, n, slack, d.at.field!, dear ? d.at.dear! : 0, from ? 1 : 0, d.at.work!);
+    return;
+  }
   const times = (x: Float64Array, out: Float64Array): void => {
     if (dear) for (let i = 0; i < n; i++) out[i] = slack * dear[i]! * x[i]!;
     else for (let i = 0; i < n; i++) out[i] = slack * x[i]!;
-    for (const m of cells) {
-      if (!m.trust) continue;
-      const at = m.at, weight = m.weight;
+    for (let m = 0; m < count; m++) {
+      const t = trust[m]!;
+      if (!t) continue;
+      const a = off[m]!, b = off[m + 1]!;
       let sum = 0;
-      for (let k = 0; k < at.length; k++) sum += weight[k]! * x[at[k]!]!;
-      sum *= m.trust;
-      for (let k = 0; k < at.length; k++) out[at[k]!]! += weight[k]! * sum;
+      for (let k = a; k < b; k++) sum += weight[k]! * x[to[k]!]!;
+      sum *= t;
+      for (let k = a; k < b; k++) out[to[k]!]! += weight[k]! * sum;
     }
   };
   // Each control point scaled by its own weight in the equations: the weights on the field differ
   // a thousandfold between a flat part and a busy one, and unscaled the steps would be many.
-  const scale = new Float64Array(n);
-  for (let i = 0; i < n; i++) scale[i] = slack * (dear ? dear[i]! : 1);
-  for (const m of cells) for (let k = 0; k < m.at.length; k++) scale[m.at[k]!]! += m.trust * m.weight[k]! * m.weight[k]!;
+  const work = d.work, scale = work.subarray(0, n), b = work.subarray(n, 2 * n), r = work.subarray(2 * n, 3 * n), z = work.subarray(3 * n, 4 * n), p = work.subarray(4 * n, 5 * n), q = work.subarray(5 * n, 6 * n);
+  for (let i = 0; i < n; i++) { scale[i] = slack * (dear ? dear[i]! : 1); b[i] = 0; }
+  for (let m = 0; m < count; m++) for (let k = off[m]!; k < off[m + 1]!; k++) scale[to[k]!]! += trust[m]! * weight[k]! * weight[k]!;
   for (let i = 0; i < n; i++) scale[i] = 1 / scale[i]!;
-  const b = new Float64Array(n), r = new Float64Array(n), z = new Float64Array(n), p = new Float64Array(n), q = new Float64Array(n);
-  cells.forEach((m, row) => { for (let k = 0; k < m.at.length; k++) b[m.at[k]!]! += m.weight[k]! * m.trust * lack[row]!; });
+  for (let m = 0; m < count; m++) for (let k = off[m]!; k < off[m + 1]!; k++) b[to[k]!]! += weight[k]! * trust[m]! * lack[m]!;
   let start = 0;
   for (let i = 0; i < n; i++) start += b[i]! * b[i]! * scale[i]!;
   // From the field as it is (a field solved for nearly the same equations a moment ago), or from nothing.
   if (from) { times(c, q); for (let i = 0; i < n; i++) r[i] = b[i]! - q[i]!; }
-  else { c.fill(0); r.set(b); }
+  else { c.fill(0, 0, n); r.set(b); }
   let rz = 0;
   for (let i = 0; i < n; i++) { z[i] = r[i]! * scale[i]!; rz += r[i]! * z[i]!; }
   p.set(z);
@@ -437,43 +459,285 @@ function keep(cells: Measure[], ask: Float64Array, K: number, step: number, digi
  * as four do).
  * Returns how far the cells are left from their lattice points (root mean square, and the worst).
  */
-export function embedLight(image: RgbaImage, key: LightKey, rounds = key.quiet === undefined ? 4 : 2, slack = SLACK): { left: number; worst: number; tries?: number } {
-  if (!key.bound) return embedLattice(image, key, key.dither, rounds, slack);
+export function embedLight(image: RgbaImage, key: LightKey, rounds = key.quiet === undefined ? 4 : 2, slack = SLACK, room = false): { left: number; worst: number; tries?: number } {
+  const d = deskOf(image.width, image.height, key)!;
+  d.src.set(image.data);
+  const done = embedDesk(d, key, rounds, slack, room);
+  image.data.set(d.dst);
+  return done;
+}
+
+/**
+ * embedLight on a picture already in the kernel's memory at src, w x h pixels (given room there
+ * first when room is set), written to memory after what the kernel holds: where it is, or nought
+ * when there is no room for the work (the picture is then as it was).
+ */
+export function embedLightAt(kernel: PixelKernel, src: number, w: number, h: number, key: LightKey, room = false, rounds = key.quiet === undefined ? 4 : 2, slack = SLACK): number {
+  const d = deskOf(w, h, key, GRID, kernel, src);
+  if (!d) return 0;
+  embedDesk(d, key, rounds, slack, room);
+  return d.at.dst!;
+}
+
+function embedDesk(d: Desk, key: LightKey, rounds: number, slack: number, room: boolean): { left: number; worst: number; tries?: number } {
+  const { w, h } = d;
+  // makeRoom first, where the picture already is.
+  if (room) {
+    if (d.kernel) d.kernel.lightRoom(d.at.src!, w * h);
+    else makeRoom(d.src);
+  }
+  shade(d, false);
+  if (!key.bound) return embedLattice(d, key, key.dither, rounds, slack);
   // Bound: the lattice is the key's for this picture's signature, and the signature is read from the
   // picture as marked. Marking moves the coarse light a little, so it is marked again with the
-  // signature it came out with until that is the one it went in with.
-  const { width: w, height: h } = image;
+  // signature it came out with until that is the one it went in with. The luma and its table of
+  // the picture as it came and as written are the embedder's own (shade, apply), not worked out again.
   const { K } = key;
-  const plain = image.data.slice();
   const frame = { x0: 0, y0: 0, x1: w, y1: h };
-  const read = (): Int8Array => signature(cellMeans(integral(luma(image), w, h), w, h, K, frame), K)!.digits;
+  const read = (): Int8Array => signature(cellMeans(d.s, w, h, K, frame), K)!.digits;
   let digits = read();
   const d8 = new Uint8Array(K * K), dither = new Float32Array(K * K);
   for (let tries = 1; ; tries++) {
     boundDither(key.bound, digits, K * K, d8);
     for (let i = 0; i < K * K; i++) dither[i] = d8[i]! / 256;
-    image.data.set(plain);
-    const done = embedLattice(image, key, dither, rounds, slack, digits);
+    if (tries > 1) shade(d, false);
+    const done = embedLattice(d, key, dither, rounds, slack, digits);
     const after = read();
-    if (tries >= 4 || after.every((d, i) => d === digits[i])) return { ...done, tries };
+    if (tries >= 4 || after.every((v, i) => v === digits[i])) return { ...done, tries };
     digits = after;
   }
 }
 
-function embedLattice(image: RgbaImage, key: LightKey, dither: Float32Array, rounds: number, slack: number, digits?: Int8Array): { left: number; worst: number } {
-  const { width: w, height: h } = image;
+/**
+ * White and black get one level of room. A pixel at the end of the scale can be moved one way
+ * only, so half of the grain written on paper white would be lost, and with it half of what the
+ * tile is read by there (measured: on six screenshots the tile read about a tenth lower on
+ * every copy). The same level all over is nothing an eye can find.
+ */
+export function makeRoom(d: Uint8Array | Uint8ClampedArray): void {
+  for (let p = 0; p < d.length; p += 4) {
+    if (d[p + 3] === 0) continue;
+    for (let c = 0; c < 3; c++) {
+      const v = d[p + c]!;
+      if (v === 255) d[p + c] = 254;
+      else if (v === 0) d[p + c] = 1;
+    }
+  }
+}
+
+/**
+ * Rows of pixels the kernel's apply is given at a time. A runtime first runs compiled code in a
+ * plain form and has it optimised when it has run a while, from the next call on: one call for a
+ * whole picture would run the plain form throughout the first time.
+ */
+const BAND = 64;
+
+/**
+ * The light of a picture worked out on a model of it (./large.ts): level, the brightness of each
+ * of its w x h pixels (each a block of the picture); hide, what the block hides (the mean of what
+ * its pixels do); dim, the share of its pixels with light left to gain. The field is solved for as
+ * for a picture, and what it gives a pixel is taken as the field times what the pixel hides, as
+ * the picture's pixels, rounded against a sequence that leaves no pattern, give it on the mean.
+ * The field, and the brightness the model ends with.
+ */
+export function embedModel(level: Float32Array, hide: Float32Array, dim: Float32Array, w: number, h: number, key: LightKey, grid = GRID, rounds = 2, slack = SLACK, onto?: { kernel: PixelKernel; at: number }): { field: Float64Array; gw: number; gh: number; y: Float32Array } | null {
+  // onto: in that kernel's memory after what it holds (at is anything of it; the model reads no picture), else from the start.
+  const d = onto ? deskOf(w, h, key, grid, onto.kernel, onto.at) : deskOf(w, h, key, grid);
+  if (!d) return null;
+  d.model = level;
+  // The rooms' table from the shares (worked out where the hide will go), then the hide.
+  d.hide.set(dim);
+  if (d.kernel) d.kernel.lightIntegral(d.at.hide!, w, h, d.at.rooms!, 0);
+  else summed(d.hide, w, h, d.rooms, false);
+  d.hide.set(hide);
+  const begin = (): void => {
+    d.y.set(level);
+    if (d.kernel) d.kernel.lightIntegral(d.at.y!, w, h, d.at.s!, 0);
+    else summed(d.y, w, h, d.s, false);
+  };
+  begin();
+  if (!key.bound) embedLattice(d, key, key.dither, rounds, slack);
+  else {
+    const { K } = key;
+    const frame = { x0: 0, y0: 0, x1: w, y1: h };
+    const read = (): Int8Array => signature(cellMeans(d.s, w, h, K, frame), K)!.digits;
+    let digits = read();
+    const d8 = new Uint8Array(K * K), dither = new Float32Array(K * K);
+    for (let tries = 1; ; tries++) {
+      boundDither(key.bound, digits, K * K, d8);
+      for (let i = 0; i < K * K; i++) dither[i] = d8[i]! / 256;
+      if (tries > 1) begin();
+      embedLattice(d, key, dither, rounds, slack, digits);
+      const after = read();
+      if (tries >= 4 || after.every((v, i) => v === digits[i])) break;
+      digits = after;
+    }
+  }
+  return { field: d.field.slice(0, d.gw * d.gh), gw: d.gw, gh: d.gh, y: d.y.slice(0, w * h) };
+}
+
+/** The model's picture as written: every pixel moved by the field times what it hides, as far as black and white let it. */
+function modelApply(level: Float32Array, y: Float32Array, w: number, h: number, c: Float64Array, gw: number, hide: Float32Array, grid: number): void {
+  const row = new Float64Array(gw);
+  for (let j = 0; j < h; j++) {
+    const v = (j + 0.5) / grid, jy = Math.floor(v), fy = v - jy;
+    const r0 = jy * gw, r1 = r0 + gw;
+    for (let i = 0; i < gw; i++) row[i] = c[r0 + i]! * (1 - fy) + c[r1 + i]! * fy;
+    for (let x = 0, p = j * w; x < w; x++, p++) {
+      const i = Math.floor(x / grid), fx = ((x & (grid - 1)) + 0.5) / grid;
+      const v = level[p]! + (row[i]! * (1 - fx) + row[i + 1]! * fx) * hide[p]!;
+      y[p] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+}
+
+/** Past this many pixels the script does the embedder's work: the kernel's memory, once grown, stays grown (about 40 bytes a pixel). */
+export const LIGHT_KERNEL_MAX_PIXELS = 8_000_000;
+
+/**
+ * What the embedder works on and with: the picture as it came (src) and as written (dst), the
+ * luma and its table, what the pixels hide, the field and the cells as a sparse matrix. In the
+ * compiled kernel's memory when there is one, and the long loops run there; in plain arrays
+ * where there is not, and the script runs them, to the same numbers.
+ */
+interface Desk {
+  kernel: PixelKernel | null;
+  w: number;
+  h: number;
+  /** Pixels between control points of the field (GRID but on a model). */
+  grid: number;
+  gw: number;
+  gh: number;
+  /** Where each array starts in the kernel's memory. */
+  at: Partial<Record<DeskName, number>>;
+  src: Uint8Array;
+  dst: Uint8Array;
+  y: Float32Array;
+  s: Float64Array;
+  rooms: Float64Array;
+  hide: Float32Array;
+  step: Float32Array;
+  wide: Float32Array;
+  field: Float64Array;
+  dear: Float32Array;
+  share: Float32Array;
+  row: Float64Array;
+  shifts: Float64Array;
+  here: Float32Array;
+  below: Float32Array;
+  /** One cell's weights as they are summed (measure). */
+  sum: Float64Array;
+  /** How many weights the cells measured so far have (measure). */
+  used: number;
+  off: Int32Array;
+  to: Int32Array;
+  weight: Float64Array;
+  trust: Float64Array;
+  lack: Float64Array;
+  /** The solve's six vectors. */
+  work: Float64Array;
+  /** A model (embedModel): the brightness each pixel starts from; no picture is written, the change is taken as it is asked. */
+  model?: Float32Array;
+}
+type DeskName = "src" | "dst" | "y" | "s" | "rooms" | "hide" | "step" | "wide" | "field" | "dear" | "share" | "row" | "shifts" | "here" | "below" | "sum" | "off" | "to" | "weight" | "trust" | "lack" | "work";
+const DESK_KINDS = { u8: Uint8Array, i32: Int32Array, f32: Float32Array, f64: Float64Array } as const;
+
+/** The desk for a picture of w x h. onto: in that kernel's memory after what it holds, the picture at src; null when there is no room. Else in the kernel's memory from its start, or in plain arrays. */
+function deskOf(w: number, h: number, key: LightKey, grid?: number): Desk;
+function deskOf(w: number, h: number, key: LightKey, grid: number, onto: PixelKernel, src: number): Desk | null;
+function deskOf(w: number, h: number, key: LightKey, grid = GRID, onto?: PixelKernel, src?: number): Desk | null {
+  const gw = Math.floor(w / grid) + 2, gh = Math.floor(h / grid) + 2, n = gw * gh, N = w * h, S = (w + 1) * (h + 1);
+  // As many cells and weights as the marking can ask for: every cell, and its four quarters should it be paper.
+  const { K, tile } = key;
+  let cells = 0, weights = 0, sum = 0;
+  const count = (x0: number, y0: number, x1: number, y1: number): void => { const m = most(x0, y0, x1, y1, grid); cells++; weights += m; if (m > sum) sum = m; };
+  for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) {
+    const x0 = (i * w) / K, y0 = (j * h) / K, x1 = ((i + 1) * w) / K, y1 = ((j + 1) * h) / K, mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    count(x0, y0, x1, y1);
+    count(x0, y0, mx, my); count(mx, y0, x1, my); count(x0, my, mx, y1); count(mx, my, x1, y1);
+  }
+  // A small cell of paper has its quarters too.
+  if (tile) {
+    const c = tile.cell;
+    for (let j = 0; j < Math.floor(h / c); j++) for (let i = 0; i < Math.floor(w / c); i++) {
+      const x0 = i * c, y0 = j * c, x1 = x0 + c, y1 = y0 + c, mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+      count(x0, y0, x1, y1);
+      count(x0, y0, mx, my); count(mx, y0, x1, my); count(x0, my, mx, y1); count(mx, my, x1, y1);
+    }
+  }
+  // The kernel's hidden needs a row of steps and three of their strongest; the script's, all of them.
+  const shape = (compiled: boolean): Array<[DeskName, keyof typeof DESK_KINDS, number]> => [
+    ["src", "u8", 4 * N], ["dst", "u8", 4 * N], ["y", "f32", N], ["s", "f64", S], ["rooms", "f64", S],
+    ["hide", "f32", N], ["step", "f32", compiled ? w : N], ["wide", "f32", compiled ? 3 * w : N], ["field", "f64", n], ["dear", "f32", n], ["share", "f32", n],
+    ["row", "f64", gw], ["shifts", "f64", 2 * w], ["here", "f32", w + 2], ["below", "f32", w + 2], ["sum", "f64", sum],
+    ["off", "i32", cells + 1], ["to", "i32", weights], ["weight", "f64", weights], ["trust", "f64", cells], ["lack", "f64", cells], ["work", "f64", 6 * n],
+  ];
+  const d = { kernel: null, w, h, grid, gw, gh, at: {}, used: 0 } as unknown as Desk;
+  const kernel = onto ?? (N <= LIGHT_KERNEL_MAX_PIXELS ? pixelKernel() : null);
+  if (kernel) {
+    if (!onto) kernel.reset();
+    let room = true;
+    // The picture as written goes where the table of rooms was: that is done with before the first is written.
+    for (const [name, kind, length] of shape(true)) if (!(d.at[name] = onto && name === "src" ? src! : name === "dst" ? 1 : kernel.alloc(length * DESK_KINDS[kind].BYTES_PER_ELEMENT))) room = false;
+    d.at.dst = d.at.rooms;
+    if (room) {
+      const buffer = kernel.memory.buffer;
+      d.kernel = kernel;
+      for (const [name, kind, length] of shape(true)) (d as unknown as Record<string, unknown>)[name] = new DESK_KINDS[kind](buffer, d.at[name]!, length);
+      return d;
+    }
+    if (onto) return null;
+    d.at = {};
+  }
+  for (const [name, kind, length] of shape(false)) (d as unknown as Record<string, unknown>)[name] = new DESK_KINDS[kind](length);
+  return d;
+}
+
+/** The luma of the picture as it came (or as written) and its summed-area table. */
+function shade(d: Desk, written: boolean): void {
+  const { w, h } = d;
+  if (d.kernel) {
+    d.kernel.lightShade(written ? d.at.dst! : d.at.src!, w, h, d.at.y!, d.at.s!);
+    return;
+  }
+  const data = written ? d.dst : d.src, y = d.y;
+  for (let i = 0, p = 0; i < w * h; i++, p += 4) y[i] = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
+  summed(y, w, h, d.s, false);
+}
+
+/** integral, into s; with rooms, of whether each pixel has light left to gain (one where it has, nought where it is FULL). */
+function summed(y: Float32Array, w: number, h: number, s: Float64Array, rooms: boolean): void {
+  s.fill(0, 0, w + 1);
+  for (let j = 0; j < h; j++) {
+    let row = 0;
+    s[(j + 1) * (w + 1)] = 0;
+    if (rooms) for (let i = 0; i < w; i++) { row += y[j * w + i]! <= FULL ? 1 : 0; s[(j + 1) * (w + 1) + i + 1] = s[j * (w + 1) + i + 1]! + row; }
+    else for (let i = 0; i < w; i++) { row += y[j * w + i]!; s[(j + 1) * (w + 1) + i + 1] = s[j * (w + 1) + i + 1]! + row; }
+  }
+}
+
+/** Marks the picture in d.src into d.dst; d.y and d.s are of d.src when it starts and of d.dst when it is done. */
+function embedLattice(d: Desk, key: LightKey, dither: Float32Array, rounds: number, slack: number, digits?: Int8Array): { left: number; worst: number } {
+  const { w, h, gw, gh, kernel } = d;
   const { K, step, tile } = key;
-  const src = image.data.slice();
-  const y = luma(image);
-  let s = integral(y, w, h);
-  const gw = Math.floor(w / GRID) + 2, gh = Math.floor(h / GRID) + 2;
+  const y = d.y, s = d.s;
+  // The kernel's apply writes every byte; the script's leaves the alpha as it finds it.
+  if (!kernel && !d.model) d.dst.set(d.src);
+  d.used = 0;
   // What each pixel hides; the field is then a share of it, and a cell's weights are taken through it.
-  const hide = key.quiet === undefined ? undefined : hidden(y, w, h, key.quiet, key.edge);
+  let hide: Float32Array | undefined;
+  if (d.model) hide = d.hide;
+  else if (key.quiet !== undefined) {
+    const [share, most] = key.edge ?? [EDGE_SHARE, EDGE_MOST];
+    if (kernel) kernel.lightHidden(d.at.y!, w, h, key.quiet, share, most, d.at.step!, d.at.wide!, d.at.hide!);
+    else hidden(y, w, h, key.quiet, key.edge, d.step, d.wide, d.hide);
+    hide = d.hide;
+  }
   const mean = (m: Measure): number => (at(s, w, h, m.x1, m.y1) - at(s, w, h, m.x0, m.y1) - at(s, w, h, m.x1, m.y0) + at(s, w, h, m.x0, m.y0)) / ((m.x1 - m.x0) * (m.y1 - m.y0));
   // The share of each cell that has room to gain light.
-  const dim = new Float32Array(w * h);
-  for (let i = 0; i < dim.length; i++) dim[i] = y[i]! <= FULL ? 1 : 0;
-  const rooms = integral(dim, w, h);
+  const rooms = d.rooms;
+  if (d.model) { /* the model's rooms are its own */ } else if (kernel) kernel.lightIntegral(d.at.y!, w, h, d.at.rooms!, 1);
+  else summed(y, w, h, rooms, true);
   const room = (m: Measure): number => (at(rooms, w, h, m.x1, m.y1) - at(rooms, w, h, m.x0, m.y1) - at(rooms, w, h, m.x1, m.y0) + at(rooms, w, h, m.x0, m.y0)) / ((m.x1 - m.x0) * (m.y1 - m.y0));
   const cells: Measure[] = [];
   const paper: number[] = [];
@@ -483,14 +747,14 @@ function embedLattice(image: RgbaImage, key: LightKey, dither: Float32Array, rou
     else m.target = latticePoint(v, offset, by, key.spare ? room(m) : 1, key.spare ? PAPER - 0.5 : 254);
     cells.push(m);
   };
-  for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) place(measure((i * w) / K, (j * h) / K, ((i + 1) * w) / K, ((j + 1) * h) / K, gw, 0, tile ? FRAME_TRUST : 1, hide, w, h), dither[j * K + i]! * step, step);
+  for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) place(measure(d, (i * w) / K, (j * h) / K, ((i + 1) * w) / K, ((j + 1) * h) / K, 0, tile ? FRAME_TRUST : 1, hide), dither[j * K + i]! * step, step);
   if (tile) {
     const c = tile.cell;
-    for (let j = 0; j < Math.floor(h / c); j++) for (let i = 0; i < Math.floor(w / c); i++) place(measure(i * c, j * c, (i + 1) * c, (j + 1) * c, gw, 0, 1, hide, w, h), tile.dither[(j % tile.P) * tile.P + (i % tile.P)]! * tile.step, tile.step);
+    for (let j = 0; j < Math.floor(h / c); j++) for (let i = 0; i < Math.floor(w / c); i++) place(measure(d, i * c, j * c, (i + 1) * c, (j + 1) * c, 0, 1, hide), tile.dither[(j % tile.P) * tile.P + (i % tile.P)]! * tile.step, tile.step);
   }
   const spared = new Uint8Array(cells.length), held = new Uint8Array(cells.length);
   for (const i of paper) spared[i] = 1;
-  const asked = new Float64Array(cells.length), field = new Float64Array(gw * gh);
+  const asked = new Float64Array(cells.length), field = d.field;
   for (let i = 0; i < cells.length; i++) asked[i] = cells[i]!.target - mean(cells[i]!);
   // What each cell may gain: the mean, over the cell, of what its pixels hide (the field at one all over).
   const cap = new Float64Array(cells.length).fill(Infinity);
@@ -517,17 +781,22 @@ function embedLattice(image: RgbaImage, key: LightKey, dither: Float32Array, rou
   // costs there what the same change in grey levels would.
   let dear: Float32Array | undefined;
   if (hide) {
-    dear = new Float32Array(gw * gh);
-    const share = new Float32Array(gw * gh);
-    for (let py = 0; py < h; py++) {
-      const v = (py + 0.5) / GRID, jy = Math.floor(v), fy = v - jy;
-      for (let px = 0; px < w; px++) {
-        const i = px >> GRID_BITS, fx = ((px & (GRID - 1)) + 0.5) / GRID, q = jy * gw + i, m = hide[py * w + px]!;
-        dear[q]! += m * (1 - fx) * (1 - fy); dear[q + 1]! += m * fx * (1 - fy); dear[q + gw]! += m * (1 - fx) * fy; dear[q + gw + 1]! += m * fx * fy;
-        share[q]! += (1 - fx) * (1 - fy); share[q + 1]! += fx * (1 - fy); share[q + gw]! += (1 - fx) * fy; share[q + gw + 1]! += fx * fy;
+    dear = d.dear;
+    if (kernel) kernel.lightDear(d.at.hide!, w, h, gw, gw * gh, key.quiet!, d.at.dear!, d.at.share!, Math.log2(d.grid));
+    else {
+      const share = d.share;
+      dear.fill(0, 0, gw * gh);
+      share.fill(0, 0, gw * gh);
+      for (let py = 0; py < h; py++) {
+        const grid = d.grid, v = (py + 0.5) / grid, jy = Math.floor(v), fy = v - jy;
+        for (let px = 0; px < w; px++) {
+          const i = Math.floor(px / grid), fx = ((px & (grid - 1)) + 0.5) / grid, q = jy * gw + i, m = hide[py * w + px]!;
+          dear[q]! += m * (1 - fx) * (1 - fy); dear[q + 1]! += m * fx * (1 - fy); dear[q + gw]! += m * (1 - fx) * fy; dear[q + gw + 1]! += m * fx * fy;
+          share[q]! += (1 - fx) * (1 - fy); share[q + 1]! += fx * (1 - fy); share[q + gw]! += (1 - fx) * fy; share[q + gw + 1]! += fx * fy;
+        }
       }
+      for (let i = 0; i < gw * gh; i++) { const around = share[i]! > 0 ? dear[i]! / share[i]! : key.quiet!; dear[i] = around * around; }
     }
-    for (let i = 0; i < dear.length; i++) { const around = share[i]! > 0 ? dear[i]! / share[i]! : key.quiet!; dear[i] = around * around; }
   }
   // Part of the way: every cell but those the signature holds where they are.
   const frameEase = key.ease ?? 1, cutsEase = key.cutsEase ?? 1;
@@ -542,26 +811,41 @@ function embedLattice(image: RgbaImage, key: LightKey, dither: Float32Array, rou
   for (const i of paper) {
     const m = cells[i]!, mx = (m.x0 + m.x1) / 2, my = (m.y0 + m.y1) / 2;
     for (const [x0, y0, x1, y1] of [[m.x0, m.y0, mx, my], [mx, m.y0, m.x1, my], [m.x0, my, mx, m.y1], [mx, my, m.x1, m.y1]] as const) {
-      const quarter = measure(x0, y0, x1, y1, gw, 0, 1, hide, w, h);
+      const quarter = measure(d, x0, y0, x1, y1, 0, 1, hide);
       quarter.target = mean(quarter);
       cells.push(quarter);
     }
+  }
+  // The cells, now all of them, as the rows of a sparse matrix for the solve (their weights are in place already, in order).
+  const { off, trust } = d;
+  off[0] = 0;
+  for (let i = 0; i < cells.length; i++) {
+    trust[i] = cells[i]!.trust;
+    off[i + 1] = off[i]! + cells[i]!.at.length;
   }
   const first = cells.map(mean);
   const ask = new Float64Array(cells.length);
   ask.set(asked);
   let left = 0, worst = 0;
   for (let round = 0; ; round++) {
-    solve(cells, ask, gw * gh, slack, field, dear, round > 0);
+    solve(d, cells.length, ask, gw * gh, slack, field, dear, round > 0);
     // Held to the limit before the picture is touched: solved again, a few times, with the weight raised where the field went past it.
     for (let again = 0; dear && again < HOLDS; again++) {
       let past = 0;
-      for (let i = 0; i < dear.length; i++) { const over = Math.abs(field[i]!); if (over > 1) { dear[i] = Math.min(1e4, dear[i]! * over * over); if (over > 1.1) past++; } }
+      for (let i = 0; i < gw * gh; i++) { const over = Math.abs(field[i]!); if (over > 1) { dear[i] = Math.min(1e4, dear[i]! * over * over); if (over > 1.1) past++; } }
       if (!past) break;
-      solve(cells, ask, gw * gh, slack, field, dear, true);
+      solve(d, cells.length, ask, gw * gh, slack, field, dear, true);
     }
-    apply(src, image.data, w, h, field, gw, y, hide);
-    s = integral(y, w, h);
+    // The picture written, its luma and that luma's table (the kernel makes the table as it goes).
+    if (d.model) {
+      modelApply(d.model, y, w, h, field, gw, hide!, d.grid);
+      if (kernel) kernel.lightIntegral(d.at.y!, w, h, d.at.s!, 0);
+      else summed(y, w, h, s, false);
+    } else if (kernel) for (let from = 0; from < h; from += BAND) kernel.lightApply(d.at.src!, d.at.dst!, w, h, d.at.field!, gw, d.at.y!, d.at.s!, hide ? d.at.hide! : 0, d.at.here!, d.at.below!, d.at.row!, d.at.shifts!, from, Math.min(h, from + BAND));
+    else {
+      apply(d.src, d.dst, w, h, field, gw, y, hide, d.here, d.below, d.row);
+      summed(y, w, h, s, false);
+    }
     left = 0; worst = 0;
     const got = cells.map(mean);
     // What the field would have given had the picture taken any value, against what it gave.
@@ -680,15 +964,23 @@ const SIN256 = Float64Array.from({ length: 256 }, (_, i) => Math.sin((2 * Math.P
 /** The two in pairs, as the compiled kernel takes them. */
 const TURNS256 = Float64Array.from({ length: 512 }, (_, i) => (i & 1 ? SIN256 : COS256)[i >> 1]!);
 
-/** Where readBound has its cells and the turns in the kernel's memory, and the epoch they were put there in. */
-let boundAt: { epoch: number; cells: number; cs: number; turns: number } | undefined;
-function boundRoom(kernel: PixelKernel, cells: number): { cs: number; turns: number } | null {
-  const epoch = kernel.epoch();
-  if (!boundAt || boundAt.epoch !== epoch || boundAt.cells < cells) {
-    const cs = kernel.alloc(16 * cells), turns = kernel.alloc(8 * TURNS256.length);
-    if (!cs || !turns) return null;
-    new Float64Array(kernel.memory.buffer, turns, TURNS256.length).set(TURNS256);
-    boundAt = { epoch, cells, cs, turns };
+/**
+ * Where readBound has its cells and the turns in the kernel's memory, and the epoch they were put
+ * there in; and room for a frame's cells at a gain, where each cell goes for each orientation of
+ * a frame of K x K, and the key.
+ */
+interface BoundRoom { epoch: number; K: number; cs: number; turns: number; share: number; cos: number; sin: number; from: number; block: number; key: number; orientation: number }
+let boundAt: BoundRoom | undefined;
+function boundRoom(kernel: PixelKernel, K: number): BoundRoom | null {
+  const epoch = kernel.epoch(), cells = K * K;
+  if (!boundAt || boundAt.epoch !== epoch || boundAt.K !== K) {
+    const room = { epoch, K, cs: kernel.alloc(16 * cells), turns: kernel.alloc(8 * TURNS256.length), share: kernel.alloc(8 * cells), cos: kernel.alloc(8 * cells), sin: kernel.alloc(8 * cells), from: kernel.alloc(4 * ORIENTATIONS * cells), block: kernel.alloc(4 * cells), key: kernel.alloc(16), orientation: kernel.alloc(4) };
+    if (!room.cs || !room.turns || !room.share || !room.cos || !room.sin || !room.from || !room.block || !room.key || !room.orientation) return null;
+    const buffer = kernel.memory.buffer, plan = boundPlan(K);
+    new Float64Array(buffer, room.turns, TURNS256.length).set(TURNS256);
+    for (let o = 0; o < ORIENTATIONS; o++) new Int32Array(buffer, room.from + 4 * o * cells, cells).set(plan.from[o]!);
+    new Int32Array(buffer, room.block, cells).set(plan.block);
+    boundAt = room;
   }
   return boundAt;
 }
@@ -784,18 +1076,23 @@ function readBound(m: Float64Array, key: LightKey, gain = 1): { score: number; o
     cos[i] = Math.cos(k * v); sin[i] = Math.sin(k * v); cells++;
   }
   if (cells < 24) return { score: 0, orientation: 0, cells };
-  // With the compiled kernel the cells lie in its memory, cos and sin in pairs, and each reading
-  // (the offsets of a signature, and the cells held against them) is one call.
+  // With the compiled kernel the frame is read there whole: every orientation, its signature and
+  // every reading of its doubtful digits.
   const kernel = n2 % 4 === 0 ? pixelKernel() : null;
-  const room = kernel && boundRoom(kernel, n2);
-  const pairs = kernel && room ? new Float64Array(kernel.memory.buffer, room.cs, 2 * n2) : null;
+  const room = kernel && boundRoom(kernel, K);
+  if (kernel && room) {
+    const buffer = kernel.memory.buffer;
+    new Float64Array(buffer, room.share, n2).set(share); new Float64Array(buffer, room.cos, n2).set(cos); new Float64Array(buffer, room.sin, n2).set(sin);
+    new Uint32Array(buffer, room.key, 4).set(key.bound!);
+    const best = kernel.bounds(room.share, room.cos, room.sin, K, room.from, room.block, room.key, room.cs, room.turns, room.orientation);
+    return { score: Math.sqrt(best / (cells / 2)), orientation: new Int32Array(kernel.memory.buffer, room.orientation, 1)[0]!, cells };
+  }
   let best = 0, bestO = 0;
   for (let o = 0; o < ORIENTATIONS; o++) {
     const from = plan.from[o]!;
     // signature(), from the shares: the blocks summed in the picture's own order of cells.
     blocks.fill(0);
-    if (pairs) for (let i = 0; i < n2; i++) { const f = from[i]!; blocks[plan.block[i]!]! += share[f]!; pairs[2 * i] = cos[f]!; pairs[2 * i + 1] = sin[f]!; }
-    else for (let i = 0; i < n2; i++) { const f = from[i]!; blocks[plan.block[i]!]! += share[f]!; c[i] = cos[f]!; s[i] = sin[f]!; }
+    for (let i = 0; i < n2; i++) { const f = from[i]!; blocks[plan.block[i]!]! += share[f]!; c[i] = cos[f]!; s[i] = sin[f]!; }
     let doubtful = 0;
     for (let n = 0; n < digits.length; n++) {
       const d = blocks[PAIRS[2 * n]!]! - blocks[PAIRS[2 * n + 1]!]!;
@@ -814,17 +1111,10 @@ function readBound(m: Float64Array, key: LightKey, gain = 1): { score: number; o
     for (let v = 0; v < 1 << doubtful; v++) {
       // The digit's sign when it is not nought is not kept by the three-way digit: both are tried through the block order.
       for (let b = 0; b < doubtful; b++) read[doubts[b]!] = (v >> b) & 1 ? otherReading(digits[doubts[b]!]!, sign[doubts[b]!]!) : digits[doubts[b]!]!;
-      let z: number;
-      if (kernel && room) {
-        for (let i = 0; i < read.length; i++) SIGNED[i] = read[i]! + 1;
-        const [h1, h2] = sip(key.bound!, SIGNED);
-        z = kernel.bound(room.cs, n2, h1, h2, room.turns);
-      } else {
-        const d8 = ditherOf(key.bound!, read, n2);
-        let re = 0, im = 0;
-        for (let i = 0; i < n2; i++) { const dc = COS256[d8[i]!]!, ds = SIN256[d8[i]!]!; re += c[i]! * dc + s[i]! * ds; im += s[i]! * dc - c[i]! * ds; }
-        z = re * re + im * im;
-      }
+      const d8 = ditherOf(key.bound!, read, n2);
+      let re = 0, im = 0;
+      for (let i = 0; i < n2; i++) { const dc = COS256[d8[i]!]!, ds = SIN256[d8[i]!]!; re += c[i]! * dc + s[i]! * ds; im += s[i]! * dc - c[i]! * ds; }
+      const z = re * re + im * im;
       if (z > best) { best = z; bestO = o; }
     }
   }
@@ -937,7 +1227,7 @@ const GAIN_STEP = 0.004;
 const LINES = 24;
 const COVER = 0.6;
 /** How many rectangles and how many rectangles open to the right are read at most. */
-const RECTANGLES = 400;
+const RECTANGLES = 250;
 const OPEN = 8;
 
 /** A copy as the lattices read it: its brightness and the summed-area table of it. Made once, it serves every reading of the copy. */
@@ -954,7 +1244,7 @@ export function seenOf(image: RgbaImage): Seen {
  * rectangle whose four sides are long straight edges of the copy (a picture set in a page); then such
  * a rectangle that runs off the right edge of the copy, three sides seen (its true width is searched).
  */
-export function detectLight(image: RgbaImage, key: LightKey, enough = Infinity, cuts = true, first: Frame[] = [], seen: Seen = seenOf(image)): LightReading {
+export function detectLight(image: RgbaImage, key: LightKey, enough = Infinity, cuts = true, first: Frame[] = [], seen: Seen = seenOf(image), frameOnly = false): LightReading {
   const { width: w, height: h } = image;
   const { K } = key;
   const { y, s } = seen;
@@ -977,6 +1267,8 @@ export function detectLight(image: RgbaImage, key: LightKey, enough = Infinity, 
       for (let d = -2; d <= 2; d += 0.5) { if (!d) continue; const g = { ...top, [side]: from + d }; const z = tryFrame(g); if (z > topScore) { topScore = z; top = g; } }
     }
   }
+  // The copy's own frame (and the ones the caller expects) only: what a copy read as it is is found by.
+  if (frameOnly) { best.frames = frames; return best; }
   if (best.score < enough && w >= 96 && h >= 96) {
     const edge = (at: number): { at: number; b: Border | null } => ({ at, b: null });
     // With the kernel the brightness is put in its memory, and the means of four are made and kept there.
@@ -1160,7 +1452,7 @@ export interface TileReading { score: number; x: number; y: number; orientation:
  * The sizes a cut is tried at, as shares of the size the picture was marked at: as it was, and the
  * round reductions and enlargements people make. A size between them is not read.
  */
-export const CUT_SCALES: readonly number[] = [1, 0.5, 0.75, 2 / 3, 1.5, 2, 1.25, 0.25];
+export const CUT_SCALES: readonly number[] = [1, 0.5, 0.75, 2 / 3, 2, 0.25];
 
 /** cos and sin, in pairs, of a mean's place on a lattice of this step, to a 64th of a grey level. */
 const WAVES = new Map<number, Float32Array>();
@@ -1265,15 +1557,15 @@ interface Axis {
   part: Float64Array;
 }
 
-function axisOf(length: number, cell: number, scale: number, whole: boolean): Axis {
-  const c = cell * scale, starts = Math.ceil(cell);
+function axisOf(length: number, cell: number, scale: number, whole: boolean, starts = Math.ceil(cell)): Axis {
+  const c = cell * scale, apart = c / starts;
   const count = new Int32Array(starts);
   let cells = 0;
-  for (let q = 0; q < starts; q++) { count[q] = Math.floor((length - q * scale) / c + 1e-9); cells += count[q]!; }
+  for (let q = 0; q < starts; q++) { count[q] = Math.floor((length - q * apart) / c + 1e-9); cells += count[q]!; }
   // The first start has the most cells, and no start two fewer: the cells of all starts are the points under cells.
   const at = new Int32Array(starts * (count[0]! + 1)), part = new Float64Array(at.length);
   for (let q = 0; q < starts; q++) for (let i = 0; i <= count[q]!; i++) {
-    let x = q * scale + i * c;
+    let x = q * apart + i * c;
     // The picture as it was marked: the corners are entries of the table. Else as at() reads between them.
     if (whole) { at[q + i * starts] = x; continue; }
     x = x < 0 ? 0 : x > length ? length : x;
@@ -1288,6 +1580,13 @@ type Found = Float64Array;
 
 /** Past this many pixels the script does the work: the kernel's memory, once grown, stays grown. */
 const KERNEL_MOST = 16_000_000;
+
+/**
+ * The most starts a side the lattice for cuts is read at: one a pixel of a 32-pixel cell. A cell's
+ * mean moves with the picture's own edges as much as with the lattice: one pixel off, a piece with
+ * hard edges reads as noise (measured: 13.3 at its start, 5.1 a pixel off).
+ */
+const MOST_STARTS = 32;
 
 /** The table, the waves and the key's plan in the kernel's memory, for a key the kernel reads (sixteen classes a side). Null when it cannot hold them. */
 function cutsInKernel(s: Float64Array, wave: Float32Array, plan: CutsPlan): { kernel: PixelKernel; s: number; wave: number; held: number; turns: number; place: number; found: number } | null {
@@ -1317,7 +1616,7 @@ function cutsInKernel(s: Float64Array, wave: Float32Array, plan: CutsPlan): { ke
  * are worked out together, and each cell's mean goes to the sums of its own start. The compiled
  * kernel (native/kernel.c, cuts) runs one size; the script below it does the same sums in the same order.
  */
-export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, spare = false, scales: readonly number[] = [1], enough = Infinity): TileReading {
+export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, spare = false, scales: readonly number[] = [1], enough = Infinity, most = MOST_STARTS): TileReading {
   const { cell, P } = tile;
   const W = w + 1, n2 = P * P, paper = spare ? PAPER : Infinity;
   const best: TileReading = { score: 0, x: 0, y: 0, orientation: 0, cells: 0, scale: 1 };
@@ -1327,13 +1626,13 @@ export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, s
   let compiled: ReturnType<typeof cutsInKernel> | undefined;
   let sums: Float64Array | undefined, out: Int32Array | undefined;
   const a = new Float64Array(2 * n2), g = new Float64Array(2 * n2);
-  for (const scale of scales) {
+  // One size, at `count` starts a side.
+  const pass = (scale: number, count: number): void => {
     const c = cell * scale;
-    if (c < 6) continue;
-    if (Math.floor(w / c) * Math.floor(h / c) < 48) continue;
-    const whole = Number.isInteger(c) && scale === 1;
-    const xs = axisOf(w, cell, scale, whole), ys = axisOf(h, cell, scale, whole);
-    const starts = xs.starts, nx = xs.cells, area = c * c, before = found[0]!;
+    const whole = Number.isInteger(c) && scale === 1 && Number.isInteger(c / count);
+    const xs = axisOf(w, cell, scale, whole, count), ys = axisOf(h, cell, scale, whole, count);
+    const starts = xs.starts, nx = xs.cells, area = c * c, before = found[0]!, apart = c / starts;
+    const rowsOf = Array.from({ length: starts }, (_, q) => q);
     if (compiled === undefined) compiled = P === 16 && w * h <= KERNEL_MOST ? cutsInKernel(s, wave, plan) : null;
     let done = false;
     if (compiled) {
@@ -1347,7 +1646,7 @@ export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, s
         new Float64Array(buffer, compiled.found, 5).set(found);
         done = true;
         // A row of starts a call: the kernel is compiled well only once it has been called a few times.
-        for (let qy = 0; qy < starts && done; qy++) if (ys.count[qy]! * xs.count[0]! >= 48) done = kernel.cuts(compiled.s, W, xa, xf, ya, yf, cols, rows, starts, qy, nx, area, paper, whole ? 1 : 0, compiled.wave, compiled.held, compiled.turns, compiled.place, compiled.found) !== 0;
+        for (const qy of rowsOf) if (done && ys.count[qy]! * xs.count[0]! >= 48) done = kernel.cuts(compiled.s, W, xa, xf, ya, yf, cols, rows, starts, qy, nx, area, paper, whole ? 1 : 0, compiled.wave, compiled.held, compiled.turns, compiled.place, compiled.found) !== 0;
         if (done) found.set(new Float64Array(kernel.memory.buffer, compiled.found, 5));
       }
       if (!done) compiled = null;
@@ -1365,7 +1664,7 @@ export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, s
           out[m] = p00 + (p01 - p00) * fx + (p10 - p00) * fy + (p00 - p01 - p10 + p11) * fx * fy;
         }
       };
-      for (let qy = 0; qy < starts; qy++) {
+      for (const qy of rowsOf) {
         const rows = ys.count[qy]!;
         if (rows * xs.count[0]! < 48) continue;
         sums.fill(0); out!.fill(0);
@@ -1411,7 +1710,14 @@ export function readTile(s: Float64Array, w: number, h: number, tile: TileKey, s
         }
       }
     }
-    if (found[0]! > before) { best.score = found[0]!; best.x = found[1]! * scale; best.y = found[2]! * scale; best.orientation = found[3]!; best.cells = found[4]!; best.scale = scale; }
+    if (found[0]! > before) { best.score = found[0]!; best.x = found[1]! * apart; best.y = found[2]! * apart; best.orientation = found[3]!; best.cells = found[4]!; best.scale = scale; }
+  };
+  // Two starts a pixel of the copy, and no more than one a pixel of the cell as it was marked: a
+  // reduced copy's cells begin anywhere between its pixels, and half a pixel off they still read.
+  for (const scale of scales) {
+    const c = cell * scale;
+    if (c < 6 || Math.floor(w / c) * Math.floor(h / c) < 48) continue;
+    pass(scale, Math.min(Math.ceil(cell), Math.ceil(2 * c), most));
     if (best.score >= enough) break;
   }
   return best;
