@@ -24,6 +24,7 @@
  */
 import { fft } from "../fft.ts";
 import { BALANCE_RATE, createBalanceStage, deriveBalanceKey, readBalance, searchBalance, type BalanceKey, type Stage } from "./balance.ts";
+import { planIn, put, room, soundFft, soundKernel, struct } from "./kernel.ts";
 import { resample } from "./resample.ts";
 
 /** Bump when the sequence layout changes; old keys keep detecting old sound. */
@@ -198,6 +199,8 @@ export interface AudioMarkOptions {
   strength?: number;
   /** `false` leaves out the second layer (balance.ts) and its delay of about a fifth of a second. */
   balance?: boolean;
+  /** @internal The loops in script although there is a kernel. */
+  script?: boolean;
 }
 
 export interface AudioMarker {
@@ -219,7 +222,7 @@ export function createAudioMarker(key: AudioKey, sampleRate: number, options: Au
   const sequence = createSequenceStage(key, sampleRate, options);
   if (options.balance === false) return sequence;
   // The band balance is set first; the sequence is laid over the result.
-  const balance = createBalanceStage(key.balance, sampleRate);
+  const balance = createBalanceStage(key.balance, sampleRate, options.script);
   return {
     delay: balance.delay + sequence.delay,
     process: (input) => sequence.process(balance.process(input)),
@@ -234,12 +237,12 @@ export function createAudioMarker(key: AudioKey, sampleRate: number, options: Au
   };
 }
 
-function createSequenceStage(key: AudioKey, sampleRate: number, options: AudioMarkOptions): Stage {
-  const analysis = analysisFor(sampleRate);
+/** Takes the next hop of the sound, whose frame begins at `start`, and returns the hop that is complete. */
+type SequenceFrames = (next: Float32Array, start: number) => ArrayLike<number>;
+
+/** The frames of the sequence in script: what the kernel's (native/sound.c) are held to. */
+function sequenceInScript(key: AudioKey, analysis: Analysis, level: number, step: number): SequenceFrames {
   const { size, hop, window, first, last, weight } = analysis;
-  const level = AUDIO_MARK_LEVEL * (options.strength ?? 1);
-  const step = RATE / sampleRate;
-  const delay = size - hop;
   const frame = new Float32Array(size);
   const overlap = new Float64Array(size);
   const host = new Float64Array(2 * size);
@@ -248,18 +251,10 @@ function createSequenceStage(key: AudioKey, sampleRate: number, options: AudioMa
   const prefix = new Float64Array(size / 2 + 1);
   const power = new Float64Array(size / 2);
   const previous = new Float64Array(size / 2);
-  const carry = new Float32Array(hop);
-  let carried = 0;
-  /** Index in the input of frame[0]; the stream starts with `delay` samples of silence. */
-  let start = -delay - hop;
-  let toSkip = delay;
-  let received = 0;
-  let emitted = 0;
-
-  function advance(next: Float32Array, out: number[]): void {
+  const complete = new Float64Array(hop);
+  return (next, start) => {
     frame.copyWithin(0, hop);
     frame.set(next, size - hop);
-    start += hop;
     let loud = 0;
     for (let i = 0; i < size; i++) {
       const value = frame[i]! * window[i]!;
@@ -295,15 +290,70 @@ function createSequenceStage(key: AudioKey, sampleRate: number, options: AudioMa
       previous.fill(0);
     }
     // The oldest hop of the frame is now complete.
+    for (let i = 0; i < hop; i++) complete[i] = frame[i]! + overlap[i]!;
+    overlap.copyWithin(0, hop);
+    overlap.fill(0, size - hop);
+    return complete;
+  };
+}
+
+/** The same frames in the kernel; null where it cannot be had. */
+function sequenceInKernel(key: AudioKey, analysis: Analysis, level: number, step: number): SequenceFrames | null {
+  const kernel = soundKernel();
+  if (!kernel) return null;
+  const { size, hop, window, first, last, weight, from, to } = analysis;
+  try {
+    const doubles = (count: number) => room(kernel, 8 * count);
+    const next = room(kernel, 4 * hop);
+    const out = room(kernel, 4 * hop);
+    const state = struct(
+      kernel,
+      [level, step, OVERSAMPLING],
+      // In the order of Sequence in native/sound.c.
+      [
+        ...planIn(kernel, size), hop, first, last, key.table.length,
+        put(kernel, window), put(kernel, weight), put(kernel, from), put(kernel, to), put(kernel, key.table),
+        room(kernel, 4 * size), doubles(size), doubles(2 * size), doubles(2 * size), doubles(size / 2 + 1), doubles(size / 2), doubles(size / 2),
+        next, out,
+      ],
+    );
+    const nextIn = new Float32Array(kernel.memory.buffer, next, hop);
+    const complete = new Float32Array(kernel.memory.buffer, out, hop);
+    return (samples, start) => {
+      nextIn.set(samples);
+      kernel.sequence(state, start);
+      return complete;
+    };
+  } catch {
+    return null;
+  }
+}
+
+function createSequenceStage(key: AudioKey, sampleRate: number, options: AudioMarkOptions): Stage {
+  const analysis = analysisFor(sampleRate);
+  const { size, hop } = analysis;
+  const level = AUDIO_MARK_LEVEL * (options.strength ?? 1);
+  const step = RATE / sampleRate;
+  const frames = (options.script ? null : sequenceInKernel(key, analysis, level, step)) ?? sequenceInScript(key, analysis, level, step);
+  const delay = size - hop;
+  const carry = new Float32Array(hop);
+  let carried = 0;
+  /** Index in the input of the frame's first sample; the stream starts with `delay` samples of silence. */
+  let start = -delay - hop;
+  let toSkip = delay;
+  let received = 0;
+  let emitted = 0;
+
+  function advance(next: Float32Array, out: number[]): void {
+    start += hop;
+    const complete = frames(next, start);
     for (let i = 0; i < hop; i++) {
       if (toSkip > 0) toSkip--;
       else if (emitted < received) {
-        out.push(frame[i]! + overlap[i]!);
+        out.push(complete[i]!);
         emitted++;
       }
     }
-    overlap.copyWithin(0, hop);
-    overlap.fill(0, size - hop);
   }
 
   function feed(input: Float32Array): Float32Array {
@@ -419,7 +469,7 @@ function whiten(samples: Float32Array, floor: number): Float32Array {
       loud += value * value;
     }
     if (loud === 0) continue;
-    fft(frame, size, false, scratch);
+    soundFft(frame, size, false, scratch);
     smoothedPower(frame, analysis, prefix, power);
     for (let k = 0; k < size; k++) {
       const bin = k <= size / 2 ? k : size - k;
@@ -433,7 +483,7 @@ function whiten(samples: Float32Array, floor: number): Float32Array {
       frame[2 * k]! *= gain;
       frame[2 * k + 1]! *= gain;
     }
-    fft(frame, size, true, scratch);
+    soundFft(frame, size, true, scratch);
     for (let i = 0; i < size; i++) {
       const index = start + i;
       if (index >= 0 && index < samples.length) out[index]! += frame[2 * i]! * window[i]! * 0.5;
@@ -448,14 +498,14 @@ function correlate(fold: Float64Array, key: AudioKey, grid: Float64Array, scratc
     grid[2 * i] = fold[i]!;
     grid[2 * i + 1] = 0;
   }
-  fft(grid, PERIOD, false, scratch);
+  soundFft(grid, PERIOD, false, scratch);
   for (let k = 0; k < PERIOD; k++) {
     const re = grid[2 * k]! * key.spectrum[2 * k]! - grid[2 * k + 1]! * key.spectrum[2 * k + 1]!;
     const im = grid[2 * k]! * key.spectrum[2 * k + 1]! + grid[2 * k + 1]! * key.spectrum[2 * k]!;
     grid[2 * k] = re;
     grid[2 * k + 1] = im;
   }
-  fft(grid, PERIOD, true, scratch);
+  soundFft(grid, PERIOD, true, scratch);
   let sum = 0;
   let squares = 0;
   let peak = -Infinity;

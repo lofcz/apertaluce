@@ -19,6 +19,8 @@ import {
 } from "../src/index.ts";
 import { __internals } from "../src/image/mark.ts";
 import { pixelKernel } from "../src/image/kernel.ts";
+import { soundFft, soundKernel } from "../src/audio/kernel.ts";
+import { fft } from "../src/fft.ts";
 
 let seed = 99;
 const random = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
@@ -452,4 +454,40 @@ test("the tile at an offset: the compiled kernel and the script still write the 
   __internals.embedInScript(inScript, key, { offset: [37, 91.5] });
   const done = __internals.embedInKernel(inKernel, key, { offset: [37, 91.5] });
   if (done) assert.deepEqual(inKernel.data, inScript.data);
+});
+
+test("the compiled kernel and the script write the very same sound", async () => {
+  const key = await deriveAudioKey("test-key-0123456789abcdef");
+  assert(soundKernel(), "this runtime compiles the kernel");
+  // Frames of 512, 1024 and 2048 samples, silence at the start and in the middle, and an end inside a frame.
+  for (const rate of [16_000, 22_050, 44_100, 48_000]) {
+    const plain = sound(3.03, rate);
+    plain.fill(0, 0, Math.round(0.4 * rate));
+    plain.fill(0, 2 * rate, Math.round(2.4 * rate));
+    for (const options of [{}, { balance: false }, { strength: 2 }]) {
+      const inScript = plain.slice();
+      const inKernel = plain.slice();
+      const a = embedAudioMark(inScript, rate, key, { ...options, script: true });
+      const b = embedAudioMark(inKernel, rate, key, options);
+      assert.equal(b.snr, a.snr, `${rate} Hz: the same change`);
+      let differ = 0;
+      for (let i = 0; i < plain.length; i++) if (inScript[i] !== inKernel[i]) differ++;
+      assert.equal(differ, 0, `${rate} Hz: samples that differ`);
+    }
+  }
+});
+
+test("the compiled transform gives the numbers of the script", () => {
+  for (const n of [2, 4, 8, 512, 1024, 2048, 32_768]) {
+    for (const inverse of [false, true]) {
+      const inScript = Float64Array.from({ length: 2 * n }, () => random() - 0.5);
+      const inKernel = inScript.slice();
+      const scratch = new Float64Array(2 * n);
+      fft(inScript, n, inverse, scratch);
+      soundFft(inKernel, n, inverse, scratch);
+      let differ = 0;
+      for (let i = 0; i < 2 * n; i++) if (inScript[i] !== inKernel[i]) differ++;
+      assert.equal(differ, 0, `${n} values, inverse ${inverse}`);
+    }
+  }
 });

@@ -17,6 +17,7 @@
  * tries the cell and band grids of each.
  */
 import { fft } from "../fft.ts";
+import { planIn, put, room, soundFft, soundKernel, struct } from "./kernel.ts";
 
 /** Rate the detector measures at. */
 export const BALANCE_RATE = 16_000;
@@ -109,13 +110,134 @@ export interface Stage {
   readonly delay: number;
 }
 
+/** What the frames of a cell are worked out with. */
+interface Layout {
+  size: number;
+  length: number;
+  width: number;
+  kMin: number;
+  window: Float64Array;
+  map: BandMap;
+  binBand: Int32Array;
+  binOther: Int32Array;
+  binMix: Float32Array;
+  overlapGain: number;
+}
+
+interface BalanceFrames {
+  /** Per band: its energy in this cell so far, and the gain it gets. */
+  energy: Float64Array;
+  gain: Float64Array;
+  /** Keeps the spectrum of a frame for its step of the cell; adds up its band energies where `measured`. */
+  measure(frame: Float32Array, step: number, measured: boolean): void;
+  /** What the gains change in the frame of this step. */
+  change(step: number): Float64Array;
+}
+
+/** The frames in script: what the kernel's (native/sound.c) are held to. */
+function balanceInScript({ size, length, width, kMin, window, map, binBand, binOther, binMix, overlapGain }: Layout): BalanceFrames {
+  const kMax = kMin + width - 1;
+  const buffer = new Float64Array(2 * size);
+  const scratch = new Float64Array(2 * size);
+  const spectra = new Float64Array(STEPS_PER_CELL * 2 * width);
+  const energy = new Float64Array(BANDS);
+  const gain = new Float64Array(BANDS);
+  const change = new Float64Array(length);
+  return {
+    energy,
+    gain,
+    measure(frame, step, measured) {
+      buffer.fill(0);
+      for (let n = 0; n < length; n++) buffer[2 * n] = frame[n]! * window[n]!;
+      fft(buffer, size, false, scratch);
+      spectra.set(buffer.subarray(2 * kMin, 2 * (kMax + 1)), step * 2 * width);
+      if (measured) {
+        for (let band = 0; band < BANDS; band++) {
+          const weights = map.weights[band]!;
+          const first = map.first[band]!;
+          let sum = 0;
+          for (let j = 0; j < weights.length; j++) sum += weights[j]! * (buffer[2 * (first + j)]! ** 2 + buffer[2 * (first + j) + 1]! ** 2);
+          energy[band]! += sum;
+        }
+      }
+    },
+    change(step) {
+      buffer.fill(0);
+      const row = step * 2 * width;
+      for (let i = 0; i < width; i++) {
+        const band = binBand[i]!;
+        if (band < 0) continue;
+        const other = binOther[i]!;
+        const mix = binMix[i]!;
+        const factor = gain[band]! * (1 - mix) + (other < 0 ? 1 : gain[other]!) * mix - 1;
+        if (factor === 0) continue;
+        const k = kMin + i;
+        const re = spectra[row + 2 * i]! * factor;
+        const im = spectra[row + 2 * i + 1]! * factor;
+        buffer[2 * k] = re;
+        buffer[2 * k + 1] = im;
+        buffer[2 * (size - k)] = re;
+        buffer[2 * (size - k) + 1] = -im;
+      }
+      fft(buffer, size, true, scratch);
+      for (let n = 0; n < length; n++) change[n] = buffer[2 * n]! * window[n]! * overlapGain;
+      return change;
+    },
+  };
+}
+
+/** The same frames in the kernel; null where it cannot be had. */
+function balanceInKernel({ size, length, width, kMin, window, map, binBand, binOther, binMix, overlapGain }: Layout): BalanceFrames | null {
+  const kernel = soundKernel();
+  if (!kernel) return null;
+  const starts = new Int32Array(BANDS + 1);
+  map.weights.forEach((row, band) => (starts[band + 1] = starts[band]! + row.length));
+  const weights = new Float32Array(starts[BANDS]!);
+  map.weights.forEach((row, band) => weights.set(row, starts[band]!));
+  try {
+    const doubles = (count: number) => room(kernel, 8 * count);
+    const energyAt = doubles(BANDS);
+    const gainAt = doubles(BANDS);
+    const heldAt = room(kernel, 4 * length);
+    const changeAt = doubles(length);
+    const state = struct(
+      kernel,
+      [overlapGain],
+      // In the order of Balance in native/sound.c.
+      [
+        ...planIn(kernel, size), length, width, kMin, BANDS,
+        put(kernel, window), put(kernel, map.first), put(kernel, starts), put(kernel, weights),
+        put(kernel, binBand), put(kernel, binOther), put(kernel, binMix),
+        doubles(2 * size), doubles(STEPS_PER_CELL * 2 * width), energyAt, gainAt, heldAt, changeAt,
+      ],
+    );
+    const { buffer } = kernel.memory;
+    const held = new Float32Array(buffer, heldAt, length);
+    const change = new Float64Array(buffer, changeAt, length);
+    return {
+      energy: new Float64Array(buffer, energyAt, BANDS),
+      gain: new Float64Array(buffer, gainAt, BANDS),
+      measure(frame, step, measured) {
+        held.set(frame);
+        kernel.measure(state, step, measured ? 1 : 0);
+      },
+      change(step) {
+        kernel.rebalance(state, step);
+        return change;
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Streaming embedder of this layer for one channel. The sound passes through
  * and only the change is added, so where no band is moved the samples are
  * untouched. A cell is decided once all of it has been heard, which is where
  * the delay comes from.
  */
-export function createBalanceStage(key: BalanceKey, rate: number): Stage {
+export function createBalanceStage(key: BalanceKey, rate: number, script = false): Stage {
   const length = 2 * Math.round((FRAME_SECONDS * rate) / 2);
   let size = 256;
   while (size < length) size *= 2;
@@ -149,11 +271,9 @@ export function createBalanceStage(key: BalanceKey, rate: number): Stage {
     } else binMix[i] = 0;
   }
 
-  const buffer = new Float64Array(2 * size);
-  const scratch = new Float64Array(2 * size);
-  const spectra = new Float64Array(STEPS_PER_CELL * 2 * width);
-  const energy = new Float64Array(BANDS);
-  const gain = new Float64Array(BANDS);
+  const layout: Layout = { size, length, width, kMin, window, map, binBand, binOther, binMix, overlapGain };
+  const frames = (script ? null : balanceInKernel(layout)) ?? balanceInScript(layout);
+  const { energy, gain } = frames;
   let held = new Float32Array(Math.max(1 << 15, 8 * size));
   let delta = new Float64Array(held.length);
   /** Index in the input of held[0]; the stream starts half a frame before the first sample. */
@@ -188,25 +308,8 @@ export function createBalanceStage(key: BalanceKey, rate: number): Stage {
   function apply(cell: number): void {
     for (let step = 0; step < STEPS_PER_CELL; step++) {
       const start = frameStart(cell * STEPS_PER_CELL + step) - origin;
-      buffer.fill(0);
-      const row = step * 2 * width;
-      for (let i = 0; i < width; i++) {
-        const band = binBand[i]!;
-        if (band < 0) continue;
-        const other = binOther[i]!;
-        const mix = binMix[i]!;
-        const factor = gain[band]! * (1 - mix) + (other < 0 ? 1 : gain[other]!) * mix - 1;
-        if (factor === 0) continue;
-        const k = kMin + i;
-        const re = spectra[row + 2 * i]! * factor;
-        const im = spectra[row + 2 * i + 1]! * factor;
-        buffer[2 * k] = re;
-        buffer[2 * k + 1] = im;
-        buffer[2 * (size - k)] = re;
-        buffer[2 * (size - k) + 1] = -im;
-      }
-      fft(buffer, size, true, scratch);
-      for (let n = 0; n < length; n++) delta[start + n]! += buffer[2 * n]! * window[n]! * overlapGain;
+      const change = frames.change(step);
+      for (let n = 0; n < length; n++) delta[start + n]! += change[n]!;
     }
   }
 
@@ -216,19 +319,7 @@ export function createBalanceStage(key: BalanceKey, rate: number): Stage {
       if (start + length > count) return;
       const step = frame % STEPS_PER_CELL;
       if (step === 0) energy.fill(0);
-      buffer.fill(0);
-      for (let n = 0; n < length; n++) buffer[2 * n] = held[start + n]! * window[n]!;
-      fft(buffer, size, false, scratch);
-      spectra.set(buffer.subarray(2 * kMin, 2 * (kMax + 1)), step * 2 * width);
-      if (step >= MEASURED_FROM && step < MEASURED_TO) {
-        for (let band = 0; band < BANDS; band++) {
-          const weights = map.weights[band]!;
-          const first = map.first[band]!;
-          let sum = 0;
-          for (let j = 0; j < weights.length; j++) sum += weights[j]! * (buffer[2 * (first + j)]! ** 2 + buffer[2 * (first + j) + 1]! ** 2);
-          energy[band]! += sum;
-        }
-      }
+      frames.measure(held.subarray(start, start + length), step, step >= MEASURED_FROM && step < MEASURED_TO);
       frame++;
       if (step !== STEPS_PER_CELL - 1) continue;
       const cell = (frame - 1 - step) / STEPS_PER_CELL;
@@ -254,7 +345,14 @@ export function createBalanceStage(key: BalanceKey, rate: number): Stage {
     }
   }
 
+  /** A long sound goes in piece by piece: what is held is moved up after every cell. */
   function feed(input: Float32Array): Float32Array {
+    const out: number[] = [];
+    for (let from = 0; from < input.length; from += 4 * size) take(input.subarray(from, from + 4 * size), out);
+    return Float32Array.from(out);
+  }
+
+  function take(input: Float32Array, out: number[]): void {
     if (count + input.length > held.length) {
       const grown = new Float32Array(Math.max(2 * held.length, count + input.length + size));
       grown.set(held.subarray(0, count));
@@ -265,9 +363,7 @@ export function createBalanceStage(key: BalanceKey, rate: number): Stage {
     }
     held.set(input, count);
     count += input.length;
-    const out: number[] = [];
     run(out);
-    return Float32Array.from(out);
   }
 
   const delay = Math.ceil(CELL_SECONDS * rate) + length;
@@ -335,7 +431,7 @@ function spectrogram(sound: Float32Array): Spectrogram {
       if (value !== 0) loud = true;
     }
     if (!loud) continue;
-    fft(buffer, size, false, scratch);
+    soundFft(buffer, size, false, scratch);
     const row = frame * bins;
     for (let k = 0; k < bins; k++) power[row + k] = buffer[2 * k]! ** 2 + buffer[2 * k + 1]! ** 2;
   }

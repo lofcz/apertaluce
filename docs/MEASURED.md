@@ -1,5 +1,34 @@
 # Measured
 
+## Sound mark: a compiled kernel (2026-12-22)
+
+The mark is the same to the last bit: the frames of both layers and the detector's transforms run in
+`native/sound.c` (8,065 bytes), the script stays and does the work where WebAssembly or its SIMD is missing,
+and a test in `test/marks.test.ts` holds the two to the same samples at 16, 22.05, 44.1 and 48 kHz.
+
+One song of 72 s at 48 kHz, one channel, processor time of one thread, node 26, a laptop that other
+work kept busy (load average 53 to 71), one run each:
+
+| | 0.6.1 | now | now, script alone |
+| --- | --- | --- | --- |
+| marking | 11,991 ms | 3,147 ms | 9,877 ms |
+| reading, marked | 1,478 ms | 677 ms | |
+| reading, unmarked | 8,722 ms | 8,103 ms | |
+
+Scores were equal in all three. A host that decodes the MP3 (mpg123), marks both channels and encodes
+again (lamejs), medians of three runs: 30,560 ms before and 14,864 ms now for one song, 30,859 and
+16,256 ms for another; the files that came out were the same byte for byte. About half of what is
+left there is the host's encoder (derived: it had 23 % of the time before).
+
+- The transform takes two of the script's passes at a time, which fetches every value half as often
+  and changes no sum. It has 69 % of the marker's remaining time.
+- A whole file given at once now goes through the band balance in pieces: what is held was moved up
+  after every cell, a whole song long each time.
+- An unmarked sound takes as long to read as before: its time is the search over tempo and pitch
+  (`agreement` in `src/audio/balance.ts`), which is still in script.
+- Not done: two frames in one transform, as a sound has no imaginary part. It would change the last
+  bits of every marked sample, in the script as well.
+
 ## The light follows what the picture hides; the detector several times faster (2026-12-08)
 
 The light of the section below was visible. On flat colour (a clear sky in a drawing, a panel of

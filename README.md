@@ -31,7 +31,7 @@
   <a href="https://www.npmjs.com/package/apertaluce">npm</a>
 </p>
 
-Invisible marks for pictures, sound and video. Keyed, survive re-encoding and editing. No dependencies, no codecs, runs anywhere JavaScript does; the picture embedder's long loops run in a small compiled kernel where WebAssembly is at hand.
+Invisible marks for pictures, sound and video. Keyed, survive re-encoding and editing. No dependencies, no codecs, runs anywhere JavaScript does; the long loops of the picture and sound marks run in small compiled kernels where WebAssembly is at hand.
 
 ## Install
 
@@ -155,7 +155,7 @@ Full tables in [docs/MEASURED.md](docs/MEASURED.md). Found / tried, 2026-12-01 a
 
 ```bash
 npm run tsc && npm test
-npm run build:kernel                                   # after a change to native/kernel.c; needs clang with wasm32 and wasm-ld
+npm run build:kernel                                   # after a change in native/; needs clang with wasm32 and wasm-ld
 npm run build:demo                                     # the demo page, into site/ (serve that folder to look at it); its editor's packages are demo/editor's own
 node bench/picture.ts                                  # the pictures of the demo, or --dir <folder>; needs ffmpeg and ImageMagick
 node bench/audio.ts --dir <folder of audio or video>   # needs ffmpeg
